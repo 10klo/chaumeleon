@@ -1,0 +1,20 @@
+# Virtual environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Downloaded datasets & generated artifacts
+real-slim-shady/data/
+real-slim-shady/runs/
+real-slim-shady/figures/
+*.pt
+*.pth
+*.ckpt
+
+# Local secrets & OS noise
+.env
+.env.*
+.DS_Store
