@@ -222,7 +222,13 @@ def compute_cmu_train_stats(train_ds: CMUKeystrokeDataset, eps_min: float = 0.00
     from causal_stream import apply_causal_delays, recompute_keystroke_features
 
     zeros = torch.zeros_like(train_ds.raw_times)
-    emitted, _ = apply_causal_delays(train_ds.raw_times, zeros, eps_min=eps_min)
+    emitted, _ = apply_causal_delays(
+        train_ds.raw_times,
+        zeros,
+        eps_min=eps_min,
+        key_ids=train_ds.key_ids,
+        is_up=train_ds.is_up,
+    )
     feats = recompute_keystroke_features(emitted, train_ds.down_pos, train_ds.up_pos)
 
     seq_key = feats["seq_key"]   # [N, 11, 3]

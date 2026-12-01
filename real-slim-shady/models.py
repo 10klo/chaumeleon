@@ -240,7 +240,8 @@ class CausalCloakerGRU(nn.Module):
             h1 = torch.zeros(B, self.hidden_dim, device=device, dtype=dtype)
             h2 = torch.zeros(B, self.hidden_dim, device=device, dtype=dtype)
         prev_lag = torch.zeros(B, device=device, dtype=dtype)
-        prev_emitted = torch.zeros(B, device=device, dtype=dtype)
+        key_down_t = torch.zeros(B, self.num_keys, device=device, dtype=dtype)
+        last_down_t = torch.full((B,), -1e9, device=device, dtype=dtype)
 
         deltas_list = []
         emitted_list = []
@@ -249,11 +250,11 @@ class CausalCloakerGRU(nn.Module):
         for i in range(T):
             step_in = torch.cat(
                 [
-                    raw_dt_scaled[:, i],          # [B, 1]
-                    key_oh[:, i],                 # [B, K]
-                    is_up_f[:, i],                # [B, 1]
+                    raw_dt_scaled[:, i],             # [B, 1]
+                    key_oh[:, i],                    # [B, K]
+                    is_up_f[:, i],                   # [B, 1]
                     (prev_lag / 0.1).unsqueeze(-1),  # [B, 1]
-                    z,                            # [B, z_dim]
+                    z,                               # [B, z_dim]
                 ],
                 dim=-1,
             )
@@ -267,11 +268,14 @@ class CausalCloakerGRU(nn.Module):
             else:
                 delta_i = torch.zeros(B, device=device, dtype=dtype)
 
-            candidate_t = raw_times[:, i] + delta_i
-            if i == 0:
-                emitted_i = candidate_t
-            else:
-                emitted_i = torch.maximum(candidate_t, prev_emitted + self.eps_min)
+            # Physically exact keyboard causality:
+            # - Key-down preserves character order (>= last_down_t + eps_min)
+            # - Key-up follows its own key-down (>= key_down_t[k_i] + eps_min)
+            up_i = is_up[:, i]
+            k_oh = key_oh[:, i]
+            same_key_down = (key_down_t * k_oh).sum(dim=-1)
+            min_allowed = torch.where(up_i == 0, last_down_t + self.eps_min, same_key_down + self.eps_min)
+            emitted_i = torch.maximum(raw_times[:, i] + delta_i, min_allowed)
 
             lag_i = emitted_i - raw_times[:, i]
 
@@ -279,7 +283,10 @@ class CausalCloakerGRU(nn.Module):
             emitted_list.append(emitted_i)
             lags_list.append(lag_i)
 
-            prev_emitted = emitted_i
+            is_down = up_i == 0
+            last_down_t = torch.where(is_down, emitted_i, last_down_t)
+            down_mask = is_down.to(dtype).unsqueeze(-1) * k_oh
+            key_down_t = key_down_t * (1.0 - down_mask) + emitted_i.unsqueeze(-1) * down_mask
             prev_lag = lag_i
 
         deltas = torch.stack(deltas_list, dim=1)         # [B, T]

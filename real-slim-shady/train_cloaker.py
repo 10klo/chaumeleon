@@ -31,6 +31,7 @@ from config import (
     TrackAConfig,
     get_full_sweep_points,
     get_pareto_sweep_points,
+    make_config_key,
     make_run_key,
 )
 from data import CMUStats, load_cmu_splits
@@ -80,10 +81,14 @@ def evaluate_f_id_uncloaked(
     total = 0
     for batch in loader:
         raw_times = batch["raw_times"].to(device)
+        key_ids = batch["key_ids"].to(device)
+        is_up = batch["is_up"].to(device)
         down_pos = batch["down_pos"].to(device)
         up_pos = batch["up_pos"].to(device)
         labels = batch["user_id"].to(device)
-        feats = apply_uncloaked(raw_times, down_pos, up_pos, eps_min=eps_min)
+        feats = apply_uncloaked(
+            raw_times, down_pos, up_pos, eps_min=eps_min, key_ids=key_ids, is_up=is_up
+        )
         logits = model(feats["seq_key"], stats)
         preds1 = logits.argmax(dim=-1)
         correct1 += int((preds1 == labels).sum().item())
@@ -112,12 +117,23 @@ def evaluate_f_bot_uncloaked(
     bot_logits_list = []
     for batch in loader:
         raw_times = batch["raw_times"].to(device)
+        key_ids = batch["key_ids"].to(device)
+        is_up = batch["is_up"].to(device)
         down_pos = batch["down_pos"].to(device)
         up_pos = batch["up_pos"].to(device)
 
-        h_feats = apply_uncloaked(raw_times, down_pos, up_pos, eps_min=eps_min)
+        h_feats = apply_uncloaked(
+            raw_times, down_pos, up_pos, eps_min=eps_min, key_ids=key_ids, is_up=is_up
+        )
         b_feats = generate_synthetic_bot_batch(
-            raw_times, down_pos, up_pos, stats, eps_min=eps_min, include_quantized=True
+            raw_times,
+            down_pos,
+            up_pos,
+            stats,
+            eps_min=eps_min,
+            include_quantized=True,
+            key_ids=key_ids,
+            is_up=is_up,
         )
         h_logits = model(h_feats["key_kin"], h_feats["dt_kin"], stats)
         b_logits = model(b_feats["key_kin"], b_feats["dt_kin"], stats)
@@ -188,11 +204,15 @@ def pretrain_discriminators(
         n_batches = 0
         for batch in train_loader:
             raw_times = batch["raw_times"].to(device)
+            key_ids = batch["key_ids"].to(device)
+            is_up = batch["is_up"].to(device)
             down_pos = batch["down_pos"].to(device)
             up_pos = batch["up_pos"].to(device)
             labels = batch["user_id"].to(device)
 
-            feats = apply_uncloaked(raw_times, down_pos, up_pos, eps_min=cfg.eps_min_sec)
+            feats = apply_uncloaked(
+                raw_times, down_pos, up_pos, eps_min=cfg.eps_min_sec, key_ids=key_ids, is_up=is_up
+            )
             logits = f_id(feats["seq_key"], stats)
             loss = F.cross_entropy(logits, labels)
 
@@ -230,12 +250,23 @@ def pretrain_discriminators(
         n_batches = 0
         for batch in train_loader:
             raw_times = batch["raw_times"].to(device)
+            key_ids = batch["key_ids"].to(device)
+            is_up = batch["is_up"].to(device)
             down_pos = batch["down_pos"].to(device)
             up_pos = batch["up_pos"].to(device)
 
-            h_feats = apply_uncloaked(raw_times, down_pos, up_pos, eps_min=cfg.eps_min_sec)
+            h_feats = apply_uncloaked(
+                raw_times, down_pos, up_pos, eps_min=cfg.eps_min_sec, key_ids=key_ids, is_up=is_up
+            )
             b_feats = generate_synthetic_bot_batch(
-                raw_times, down_pos, up_pos, stats, eps_min=cfg.eps_min_sec, include_quantized=True
+                raw_times,
+                down_pos,
+                up_pos,
+                stats,
+                eps_min=cfg.eps_min_sec,
+                include_quantized=True,
+                key_ids=key_ids,
+                is_up=is_up,
             )
             key_kin = torch.cat([h_feats["key_kin"], b_feats["key_kin"]], dim=0)
             dt_kin = torch.cat([h_feats["dt_kin"], b_feats["dt_kin"]], dim=0)
@@ -417,12 +448,12 @@ def compute_cloaker_losses(
     within_dd_err = ((feats["DD"].std(dim=1, unbiased=False) - stats.within_dd_std) / 0.05).pow(2).mean()
     l_var = batch_mean.pow(2).mean() + (batch_var - 1.0).pow(2).mean() + 2.0 * coral_loss + within_h_err + 0.5 * within_dd_err
 
-    # Bounded mode-seeking diversity loss across z1 vs z2 to prevent posterior collapse
+    # Bounded mode-seeking diversity loss across z1 vs z2 (normalized by sqrt(z_dim))
     l_ms = torch.zeros((), device=z_feat.device, dtype=z_feat.dtype)
     if feats_alt is not None and z1 is not None and z2 is not None and z1.size(-1) > 0:
         z_feat_2 = (feats_alt["flat_31"] - stats.flat_31_mean) / stats.flat_31_std
         feat_diff = (z_feat - z_feat_2).abs().mean(dim=-1)
-        z_diff = (z1 - z2).norm(p=2, dim=-1).clamp(min=1e-4)
+        z_diff = (z1 - z2).norm(p=2, dim=-1).div(math.sqrt(z1.size(-1))).clamp(min=1e-4)
         l_ms = -torch.clamp(feat_diff / z_diff, max=0.8).mean()
 
     total = (
@@ -460,6 +491,7 @@ def train_single_cloaker(
     resume: bool = False,
 ) -> Path:
     """Train one CausalCloakerGRU config (frozen phase + adversarial shadow fine-tuning)."""
+    config_key = make_config_key(cfg.track, delta_max_ms, lambda_id, lambda_lat, z_dim)
     run_key = make_run_key(cfg.track, delta_max_ms, lambda_id, lambda_lat, z_dim, seed)
     run_dir = out_dir / run_key
     done_path = run_dir / "done.json"
@@ -473,9 +505,18 @@ def train_single_cloaker(
     set_seed(seed)
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    train_loader = DataLoader(datasets["train"], batch_size=cfg.batch_size, shuffle=True, drop_last=True)
-    val_loader = DataLoader(datasets["val"], batch_size=128, shuffle=False)
-    test_loader = DataLoader(datasets["test"], batch_size=128, shuffle=False)
+    # Keep small CMU training tensors GPU-resident to avoid per-epoch CPU DataLoader overhead
+    tr_ds = datasets["train"]
+    tr_rt = tr_ds.raw_times.to(device)
+    tr_ki = tr_ds.key_ids.to(device)
+    tr_iu = tr_ds.is_up.to(device)
+    tr_dp = tr_ds.down_pos.to(device)
+    tr_up = tr_ds.up_pos.to(device)
+    tr_y = tr_ds.user_ids.to(device)
+    n_tr = tr_rt.size(0)
+
+    val_loader = DataLoader(datasets["val"], batch_size=256, shuffle=False)
+    test_loader = DataLoader(datasets["test"], batch_size=256, shuffle=False)
 
     cloaker = CausalCloakerGRU(
         num_keys=cfg.num_keys,
@@ -518,6 +559,7 @@ def train_single_cloaker(
 
     bot_thresh = float(disc_meta["bot_threshold_95tpr"])
     best_score = float("inf")
+    best_epoch = -1
     best_val_metrics: Dict[str, float] = {}
     history: List[Dict[str, Any]] = []
 
@@ -525,16 +567,12 @@ def train_single_cloaker(
         cloaker.eval()
         shadow_id.train()
         for _ in range(n_epochs):
-            for b in train_loader:
-                rt = b["raw_times"].to(device)
-                ki = b["key_ids"].to(device)
-                iu = b["is_up"].to(device)
-                dp = b["down_pos"].to(device)
-                up = b["up_pos"].to(device)
-                y = b["user_id"].to(device)
+            perm = torch.randperm(n_tr, device=device)
+            for start in range(0, n_tr - cfg.batch_size + 1, cfg.batch_size):
+                idx = perm[start : start + cfg.batch_size]
                 with torch.no_grad():
-                    cf = cloaker(rt, ki, iu, dp, up)
-                s_loss = F.cross_entropy(shadow_id(cf["seq_key"], stats), y)
+                    cf = cloaker(tr_rt[idx], tr_ki[idx], tr_iu[idx], tr_dp[idx], tr_up[idx])
+                s_loss = F.cross_entropy(shadow_id(cf["seq_key"], stats), tr_y[idx])
                 opt_shadow_id.zero_grad()
                 s_loss.backward()
                 nn.utils.clip_grad_norm_(shadow_id.parameters(), cfg.grad_clip)
@@ -544,26 +582,33 @@ def train_single_cloaker(
 
     step_idx = 0
     midpoint_adv = cfg.epochs_gen_frozen + max(cfg.epochs_gen_adv // 2, 1)
+    epochs_since_reset = 0
     for epoch in range(1, total_epochs + 1):
         in_adv_phase = epoch > cfg.epochs_gen_frozen
         if epoch == cfg.epochs_gen_frozen + 1 and cfg.epochs_gen_adv > 2:
             # Fresh adaptive shadow warmup right as Phase 2b starts
             _warmup_shadow_id(n_epochs=3)
+            epochs_since_reset = 0
         elif epoch == midpoint_adv and cfg.epochs_gen_adv >= 10:
             # Reset shadow_id mid-way so G_theta cannot co-adapt with a stale adversary
             shadow_id, opt_shadow_id = _new_shadow_id()
-            _warmup_shadow_id(n_epochs=2)
+            _warmup_shadow_id(n_epochs=3)
+            epochs_since_reset = 0
+        elif in_adv_phase:
+            epochs_since_reset += 1
 
         cloaker.train()
         ep_losses: List[float] = []
+        perm = torch.randperm(n_tr, device=device)
 
-        for batch in train_loader:
-            raw_times = batch["raw_times"].to(device)
-            key_ids = batch["key_ids"].to(device)
-            is_up = batch["is_up"].to(device)
-            down_pos = batch["down_pos"].to(device)
-            up_pos = batch["up_pos"].to(device)
-            labels = batch["user_id"].to(device)
+        for start in range(0, n_tr - cfg.batch_size + 1, cfg.batch_size):
+            idx = perm[start : start + cfg.batch_size]
+            raw_times = tr_rt[idx]
+            key_ids = tr_ki[idx]
+            is_up = tr_iu[idx]
+            down_pos = tr_dp[idx]
+            up_pos = tr_up[idx]
+            labels = tr_y[idx]
 
             # Generator step (batch [z1; z2] in a single cloaker pass when z_dim > 0)
             if z_dim > 0:
@@ -604,16 +649,23 @@ def train_single_cloaker(
             opt_g.step()
             ep_losses.append(float(loss.item()))
 
-            # Alternating shadow adversary updates during Phase 2b (reuse detached feats)
+            # Alternating shadow adversary updates during Phase 2b (uses BOTH z1 & z2 draws)
             if in_adv_phase and (step_idx % cfg.adv_every_k_steps == 0):
-                detached_seq = feats["seq_key"].detach()
+                if feats_alt is not None:
+                    detached_seq = torch.cat(
+                        [feats["seq_key"].detach(), feats_alt["seq_key"].detach()], dim=0
+                    )
+                    shadow_labels = torch.cat([labels, labels], dim=0)
+                else:
+                    detached_seq = feats["seq_key"].detach()
+                    shadow_labels = labels
                 detached_key_kin = feats["key_kin"].detach()
                 detached_dt_kin = feats["dt_kin"].detach()
 
                 shadow_id.train()
                 for _ in range(cfg.adv_shadow_steps):
                     s_logits = shadow_id(detached_seq, stats)
-                    s_id_loss = F.cross_entropy(s_logits, labels)
+                    s_id_loss = F.cross_entropy(s_logits, shadow_labels)
                     opt_shadow_id.zero_grad()
                     s_id_loss.backward()
                     nn.utils.clip_grad_norm_(shadow_id.parameters(), cfg.grad_clip)
@@ -621,9 +673,18 @@ def train_single_cloaker(
                 shadow_id.eval()
 
                 with torch.no_grad():
-                    h_feats = apply_uncloaked(raw_times, down_pos, up_pos, eps_min=cfg.eps_min_sec)
+                    h_feats = apply_uncloaked(
+                        raw_times, down_pos, up_pos, eps_min=cfg.eps_min_sec, key_ids=key_ids, is_up=is_up
+                    )
                     b_feats = generate_synthetic_bot_batch(
-                        raw_times, down_pos, up_pos, stats, eps_min=cfg.eps_min_sec, include_quantized=True
+                        raw_times,
+                        down_pos,
+                        up_pos,
+                        stats,
+                        eps_min=cfg.eps_min_sec,
+                        include_quantized=True,
+                        key_ids=key_ids,
+                        is_up=is_up,
                     )
                 shadow_bot.train()
                 half = raw_times.size(0) // 2
@@ -654,7 +715,7 @@ def train_single_cloaker(
         val_m = evaluate_cloaker_static(
             cloaker, f_id, f_bot, val_loader, stats, bot_thresh, device, seed=777
         )
-        # During Phase 2b also measure shadow_id accuracy on val as adaptive proxy for checkpoint selection
+        # During Phase 2b also measure shadow_id accuracy on val as adaptive proxy
         if in_adv_phase:
             sh_m = evaluate_cloaker_static(
                 cloaker, shadow_id, f_bot, val_loader, stats, bot_thresh, device, seed=778
@@ -666,10 +727,12 @@ def train_single_cloaker(
         bot_penalty = 2.0 * max(0.0, val_m["static_bot_fpr"] - 0.12)
         reid_proxy = val_m["val_shadow_reid_top1"] if in_adv_phase else val_m["static_reid_top1"]
         score = reid_proxy + bot_penalty
-        # Select checkpoint strictly from Phase 2b (or last epoch in tiny smoke runs)
-        can_select = in_adv_phase or (total_epochs <= 6)
+        # Cooldown after shadow_id reset prevents picking an epoch while shadow_id is undertrained
+        cooldown_ok = (epochs_since_reset >= 5) or (cfg.epochs_gen_adv < 10)
+        can_select = (in_adv_phase and cooldown_ok) or (total_epochs <= 6)
         if can_select and (score < best_score):
             best_score = score
+            best_epoch = epoch
             best_val_metrics = val_m
             atomic_torch_save(best_ckpt_path, cloaker.state_dict())
 
@@ -686,6 +749,8 @@ def train_single_cloaker(
 
     atomic_torch_save(last_ckpt_path, cloaker.state_dict())
     if not best_ckpt_path.exists():
+        best_epoch = total_epochs
+        best_val_metrics = history[-1]
         atomic_torch_save(best_ckpt_path, cloaker.state_dict())
 
     cloaker.load_state_dict(torch.load(best_ckpt_path, map_location=device, weights_only=True))
@@ -694,6 +759,7 @@ def train_single_cloaker(
     )
 
     summary = {
+        "config_key": config_key,
         "run_key": run_key,
         "track": cfg.track,
         "delta_max_ms": delta_max_ms,
@@ -703,6 +769,7 @@ def train_single_cloaker(
         "lambda_div": cfg.lambda_div,
         "z_dim": z_dim,
         "seed": seed,
+        "best_epoch": best_epoch,
         "val_metrics": best_val_metrics,
         "test_static_metrics": test_m,
     }

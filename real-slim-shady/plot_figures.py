@@ -42,10 +42,20 @@ plt.rcParams.update(
 )
 
 
+def _ensure_config_key(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    if "config_key" not in df.columns:
+        df["config_key"] = df["name"]
+    else:
+        df["config_key"] = df["config_key"].fillna(df["name"])
+    return df
+
+
 def plot_figure1_pareto(df: pd.DataFrame, out_dir: Path) -> None:
     """Figure 1: Adaptive User Re-ID Accuracy vs. Bot-Detection FPR Pareto Frontier."""
+    df = _ensure_config_key(df)
     agg = (
-        df.groupby(["name", "family"], as_index=False)
+        df.groupby(["config_key", "family"], as_index=False)
         .agg(
             reid_mean=("adaptive_max_reid_top1", "mean"),
             reid_std=("adaptive_max_reid_top1", "std"),
@@ -109,6 +119,7 @@ def plot_figure1_pareto(df: pd.DataFrame, out_dir: Path) -> None:
 
 def plot_figure2_static_vs_adaptive(df: pd.DataFrame, out_dir: Path) -> None:
     """Figure 2: Static vs. Adaptive Re-ID Gap exposing deterministic relabeling illusion."""
+    df = _ensure_config_key(df)
     groups = []
     uncloaked = df[df["family"] == "uncloaked"]
     if not uncloaked.empty:
@@ -116,17 +127,16 @@ def plot_figure2_static_vs_adaptive(df: pd.DataFrame, out_dir: Path) -> None:
 
     det = df[df["family"] == "causal_cloaker_det"]
     if not det.empty:
-        best_det_name = det.groupby("name")["static_reid_top1"].mean().idxmin()
-        groups.append((f"Deterministic G_theta\n(z=0)", det[det["name"] == best_det_name]))
+        best_det_key = det.groupby("config_key")["static_reid_top1"].mean().idxmin()
+        groups.append(("Deterministic G_theta\n(z=0)", det[det["config_key"] == best_det_key]))
 
     stoch = df[df["family"] == "causal_cloaker_stoch"]
     if not stoch.empty:
-        # Pick the best privacy point with reasonable bot FPR (< 25%) and lag <= 75 ms if available
-        stoch_agg = stoch.groupby("name", as_index=False).mean(numeric_only=True)
+        stoch_agg = stoch.groupby("config_key", as_index=False).mean(numeric_only=True)
         feasible = stoch_agg[(stoch_agg["static_bot_fpr"] <= 0.25) & (stoch_agg["median_lag_ms"] <= 80.0)]
         cand = feasible if not feasible.empty else stoch_agg
-        best_stoch_name = cand.loc[cand["adaptive_max_reid_top1"].idxmin(), "name"]
-        groups.append((f"Stochastic G_theta\n(z~N(0,I_8))", stoch[stoch["name"] == best_stoch_name]))
+        best_stoch_key = cand.loc[cand["adaptive_max_reid_top1"].idxmin(), "config_key"]
+        groups.append(("Stochastic G_theta\n(z~N(0,I_8))", stoch[stoch["config_key"] == best_stoch_key]))
 
     if len(groups) < 2:
         return
@@ -224,9 +234,9 @@ def plot_figure3_manifold(
         up = b["up_pos"].to(device)
 
         outputs = {
-            "Real Human": apply_uncloaked(rt, dp, up, cfg.eps_min_sec),
-            "Half-Normal Jitter (50ms)": apply_halfnormal_causal_jitter(rt, dp, up, 0.050, 0.300, cfg.eps_min_sec),
-            "Fixed-Tick Quant (50ms)": apply_fixed_tick_quantization(rt, dp, up, 0.050, cfg.eps_min_sec),
+            "Real Human": apply_uncloaked(rt, dp, up, cfg.eps_min_sec, ki, iu),
+            "Half-Normal Jitter (50ms)": apply_halfnormal_causal_jitter(rt, dp, up, 0.050, 0.300, cfg.eps_min_sec, None, ki, iu),
+            "Fixed-Tick Quant (50ms)": apply_fixed_tick_quantization(rt, dp, up, 0.050, cfg.eps_min_sec, ki, iu),
             "Causal Cloaker G_theta": cloaker(rt, ki, iu, dp, up),
         }
         for label, fdict in outputs.items():

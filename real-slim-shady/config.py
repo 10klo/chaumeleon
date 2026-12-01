@@ -57,7 +57,7 @@ class TrackAConfig:
     # Alternating adversarial fine-tuning parameters (Phase 2b)
     adv_shadow_lr: float = 1.5e-3
     adv_shadow_weight: float = 1.0
-    adv_shadow_steps: int = 2
+    adv_shadow_steps: int = 1
     adv_bot_lr: float = 5e-4
     adv_bot_weight: float = 0.5
     adv_every_k_steps: int = 1
@@ -65,6 +65,20 @@ class TrackAConfig:
     # Adaptive evaluation defaults
     epochs_adapt: int = 40
     seed: int = 42
+
+
+def make_config_key(
+    track: str,
+    delta_max_ms: float,
+    lambda_id: float,
+    lambda_lat: float,
+    z_dim: int,
+) -> str:
+    """Create a seed-free configuration key for grouping multi-seed runs."""
+    return (
+        f"{track}_dmax{int(round(delta_max_ms))}"
+        f"_lid{lambda_id:g}_llat{lambda_lat:g}_z{z_dim}"
+    )
 
 
 def make_run_key(
@@ -76,10 +90,7 @@ def make_run_key(
     seed: int,
 ) -> str:
     """Create a deterministic, filesystem-safe key for a cloaker training config."""
-    return (
-        f"{track}_dmax{int(round(delta_max_ms))}"
-        f"_lid{lambda_id:g}_llat{lambda_lat:g}_z{z_dim}_s{seed}"
-    )
+    return f"{make_config_key(track, delta_max_ms, lambda_id, lambda_lat, z_dim)}_s{seed}"
 
 
 def get_pareto_sweep_points() -> List[tuple[float, float, float, int]]:

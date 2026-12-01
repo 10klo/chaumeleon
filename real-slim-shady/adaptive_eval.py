@@ -29,7 +29,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from sklearn.metrics import roc_auc_score
-from torch.utils.data import DataLoader, TensorDataset
+from torch import Tensor
+from torch.utils.data import DataLoader
 
 from baselines import (
     apply_fixed_tick_quantization,
@@ -38,7 +39,7 @@ from baselines import (
     apply_uniform_causal_jitter,
     generate_synthetic_bot_batch,
 )
-from config import DEFAULT_DATA_DIR, DEFAULT_RUNS_DIR, TrackAConfig
+from config import DEFAULT_DATA_DIR, DEFAULT_RUNS_DIR, TrackAConfig, make_config_key
 from data import CMUKeystrokeDataset, CMUStats, load_cmu_splits
 from models import (
     CausalCloakerGRU,
@@ -348,6 +349,8 @@ def fit_unseen_kinematic_bot_auditor(
                 stats,
                 eps_min=eps_min,
                 include_quantized=True,
+                key_ids=b["key_ids"].to(device),
+                is_up=b["is_up"].to(device),
             )
             tabs.append(extract_tabular_features(bf))
         return np.concatenate(tabs, axis=0)
@@ -519,7 +522,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--track", type=str, default="cmu", choices=["cmu"])
     p.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     p.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
-    p.add_argument("--seeds", type=int, nargs="+", default=[42])
+    p.add_argument("--seeds", type=int, nargs="+", default=[42], help="Seeds for baseline audits (and optional eval override).")
+    p.add_argument("--eval-seeds", type=int, nargs="+", default=None, help="Optional explicit eval seeds per checkpoint; defaults to each checkpoint's train_seed.")
     p.add_argument("--epochs-adapt", type=int, default=40)
     p.add_argument("--skip-baselines", action="store_true")
     p.add_argument("--smoke", action="store_true")
@@ -547,7 +551,9 @@ def main() -> None:
     uncloaked_splits = {
         split: transform_dataset(
             ds,
-            lambda b: apply_uncloaked(b["raw_times"], b["down_pos"], b["up_pos"], cfg.eps_min_sec),
+            lambda b: apply_uncloaked(
+                b["raw_times"], b["down_pos"], b["up_pos"], cfg.eps_min_sec, b["key_ids"], b["is_up"]
+            ),
             device,
             seed=99,
         )
@@ -559,7 +565,9 @@ def main() -> None:
 
     records_map = load_existing_jsonl(out_dir / "adaptive_benchmark.jsonl") if args.resume else {}
 
-    def _run_if_needed(name: str, family: str, meta: Dict[str, Any], fn: Callable, seed: int) -> None:
+    def _run_if_needed(
+        name: str, config_key: str, family: str, meta: Dict[str, Any], fn: Callable, seed: int
+    ) -> None:
         key = f"{name}__s{seed}"
         if args.resume and key in records_map:
             print(f"[Resume] Skipping completed audit {key}")
@@ -567,7 +575,7 @@ def main() -> None:
         rec = evaluate_defense(
             name=name,
             family=family,
-            meta_extra=meta,
+            meta_extra={"config_key": config_key, **meta},
             transform_fn=fn,
             datasets=datasets,
             uncloaked_splits=uncloaked_splits,
@@ -590,40 +598,49 @@ def main() -> None:
         _run_if_needed(
             "uncloaked",
             "uncloaked",
+            "uncloaked",
             {"param": 0.0},
-            lambda b: apply_uncloaked(b["raw_times"], b["down_pos"], b["up_pos"], cfg.eps_min_sec),
+            lambda b: apply_uncloaked(
+                b["raw_times"], b["down_pos"], b["up_pos"], cfg.eps_min_sec, b["key_ids"], b["is_up"]
+            ),
             base_seed,
         )
         u_grid = [30.0, 60.0] if args.smoke else [20.0, 40.0, 60.0, 100.0, 150.0]
         for d_ms in u_grid:
+            bname = f"uniform_{int(d_ms)}ms"
             _run_if_needed(
-                f"uniform_{int(d_ms)}ms",
+                bname,
+                bname,
                 "uniform_jitter",
                 {"delta_max_ms": d_ms},
                 lambda b, d=d_ms / 1000.0: apply_uniform_causal_jitter(
-                    b["raw_times"], b["down_pos"], b["up_pos"], d, cfg.eps_min_sec
+                    b["raw_times"], b["down_pos"], b["up_pos"], d, cfg.eps_min_sec, None, b["key_ids"], b["is_up"]
                 ),
                 base_seed,
             )
         hn_grid = [30.0, 60.0] if args.smoke else [15.0, 30.0, 50.0, 80.0, 120.0]
         for s_ms in hn_grid:
+            bname = f"halfnorm_{int(s_ms)}ms"
             _run_if_needed(
-                f"halfnorm_{int(s_ms)}ms",
+                bname,
+                bname,
                 "halfnormal_jitter",
                 {"sigma_ms": s_ms},
                 lambda b, s=s_ms / 1000.0: apply_halfnormal_causal_jitter(
-                    b["raw_times"], b["down_pos"], b["up_pos"], s, 0.300, cfg.eps_min_sec
+                    b["raw_times"], b["down_pos"], b["up_pos"], s, 0.300, cfg.eps_min_sec, None, b["key_ids"], b["is_up"]
                 ),
                 base_seed,
             )
         q_grid = [25.0, 50.0] if args.smoke else [25.0, 50.0, 100.0]
         for q_ms in q_grid:
+            bname = f"quantized_{int(q_ms)}ms"
             _run_if_needed(
-                f"quantized_{int(q_ms)}ms",
+                bname,
+                bname,
                 "fixed_quantization",
                 {"tick_ms": q_ms},
                 lambda b, q=q_ms / 1000.0: apply_fixed_tick_quantization(
-                    b["raw_times"], b["down_pos"], b["up_pos"], q, cfg.eps_min_sec
+                    b["raw_times"], b["down_pos"], b["up_pos"], q, cfg.eps_min_sec, b["key_ids"], b["is_up"]
                 ),
                 base_seed,
             )
@@ -639,6 +656,10 @@ def main() -> None:
         run_key = tr_summary["run_key"]
         dmax_ms = float(tr_summary["delta_max_ms"])
         z_dim = int(tr_summary["z_dim"])
+        train_seed = int(tr_summary["seed"])
+        config_key = tr_summary.get("config_key") or make_config_key(
+            cfg.track, dmax_ms, float(tr_summary["lambda_id"]), float(tr_summary["lambda_lat"]), z_dim
+        )
         family = "causal_cloaker_det" if z_dim == 0 else "causal_cloaker_stoch"
 
         cloaker = CausalCloakerGRU(
@@ -651,16 +672,19 @@ def main() -> None:
         cloaker.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
         cloaker.eval()
 
-        for eval_seed in args.seeds:
+        # Default to evaluating each trained checkpoint with its own matching seed (no train x eval cross-product)
+        eval_seeds = args.eval_seeds if args.eval_seeds is not None else [train_seed]
+        for eval_seed in eval_seeds:
             _run_if_needed(
                 run_key,
+                config_key,
                 family,
                 {
                     "delta_max_ms": dmax_ms,
                     "lambda_id": tr_summary["lambda_id"],
                     "lambda_lat": tr_summary["lambda_lat"],
                     "z_dim": z_dim,
-                    "train_seed": tr_summary["seed"],
+                    "train_seed": train_seed,
                 },
                 lambda b, m=cloaker: m(
                     b["raw_times"], b["key_ids"], b["is_up"], b["down_pos"], b["up_pos"]
