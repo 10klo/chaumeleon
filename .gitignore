@@ -7,9 +7,9 @@ __pycache__/
 .ipynb_checkpoints/
 
 # Downloaded datasets & generated artifacts
-real-slim-shady/data/
-real-slim-shady/runs/
-real-slim-shady/figures/
+chaumeleon/data/
+chaumeleon/runs/
+chaumeleon/figures/
 *.pt
 *.pth
 *.ckpt
