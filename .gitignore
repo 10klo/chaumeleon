@@ -13,6 +13,7 @@ figures/
 *.pt
 *.pth
 *.ckpt
+*.pdf
 
 # Local secrets & OS noise
 .env
