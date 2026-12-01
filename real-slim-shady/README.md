@@ -1,8 +1,8 @@
 # Chaumeleon: Manifold-Preserving Causal Behavioral Cloaking
 
-Human keyboard typing and cursor movement carry deeply ingrained neuromuscular invariants—habitual digraph timings, key-press overlap (rollover), and micro-acceleration profiles—that enable silent cross-session behavioral fingerprinting. Existing obfuscation approaches typically fail in at least one of three ways: perturbing derived feature vectors offline (violating temporal causality and exact kinematic identities), injecting uncorrelated random jitter (pushing traces off the human motor manifold so kinematic anti-bot detectors flag the user), or applying deterministic transformations that fool frozen classifiers while remaining trivially linkable under adaptive retraining.
+Human keyboard typing and cursor movement carry deeply ingrained neuromuscular invariants (habitual digraph timings, key-press overlap/rollover, and micro-acceleration profiles) that enable silent cross-session behavioral fingerprinting. Existing obfuscation approaches typically fail in at least one of three ways: perturbing derived feature vectors offline (violating temporal causality and exact kinematic identities), injecting uncorrelated random jitter (pushing traces off the human motor manifold so kinematic anti-bot detectors flag the user), or applying deterministic transformations that fool frozen classifiers while remaining trivially linkable under adaptive retraining.
 
-This project implements a lightweight, strictly causal neural cloaker that buffers live raw hardware events with bounded non-negative delays ($\delta_i \ge 0$) and deterministically recomputes all downstream timing and kinematic features. Trained jointly against a user identifier and a multi-scale derivative human-vs.-bot discriminator—with per-repetition stochasticity and population-manifold regularization—the cloaker aims to blend each user's live input into a crowd of plausible human lookalikes, reducing session-disjoint static and adaptive re-identification while keeping anti-bot false-positive rates near uncloaked human levels under bounded perceptual lag.
+This project implements a lightweight, strictly causal neural cloaker that buffers live raw hardware events with bounded non-negative delays ($\delta_i \ge 0$) and deterministically recomputes all downstream timing and kinematic features. Trained jointly against a user identifier and a multi-scale derivative human-vs.-bot discriminator with per-repetition stochasticity and population-manifold regularization, the cloaker aims to blend each user's live input into a crowd of plausible human lookalikes, reducing session-disjoint static and adaptive re-identification while keeping anti-bot false-positive rates near uncloaked human levels under bounded perceptual lag.
 
 ## Core Constraints
 
@@ -12,15 +12,15 @@ This project implements a lightweight, strictly causal neural cloaker that buffe
 
 ## Repository Layout
 
-- `config.py` — Experiment hyperparameters, sweep grids, and run/config key helpers.
-- `data.py` — Dataset loading, 22-event chronological press/release stream reconstruction, and session-disjoint splits (CMU Sessions 1–6 train, 7 val, 8 test).
-- `causal_stream.py` — Differentiable causal buffering and exact kinematic feature recomputation.
-- `models.py` — BiGRU user identifier, 1D-CNN verifier, multi-scale derivative 1D-CNN human-vs.-bot discriminator, and strictly causal 2-layer GRU cloaker.
-- `baselines.py` — Causal non-neural baselines and synthetic bot generators.
-- `train_cloaker.py` — Pretraining, two-phase adversarial cloaker training, and resumable sweep runner.
-- `adaptive_eval.py` — Full static, unseen, and adaptive retraining evaluation benchmark.
-- `plot_figures.py` — Generates the Privacy–Humanity Pareto frontier, Static vs. Adaptive Re-ID gap, and motor-manifold diagnostic plots.
-- `tests/` — Unit tests verifying strict causality (zero future Jacobian), kinematic identities, rollover malleability, and session-disjoint splits.
+- `config.py`: Experiment hyperparameters, sweep grids, and run/config key helpers.
+- `data.py`: Dataset loading, 22-event chronological press/release stream reconstruction, and session-disjoint splits (CMU Sessions 1-6 train, 7 val, 8 test).
+- `causal_stream.py`: Differentiable causal buffering and exact kinematic feature recomputation.
+- `models.py`: BiGRU user identifier, 1D-CNN verifier, multi-scale derivative 1D-CNN human-vs.-bot discriminator, and strictly causal 2-layer GRU cloaker.
+- `baselines.py`: Causal non-neural baselines and synthetic bot generators.
+- `train_cloaker.py`: Pretraining, two-phase adversarial cloaker training, and resumable sweep runner.
+- `adaptive_eval.py`: Full static, unseen, and adaptive retraining evaluation benchmark.
+- `plot_figures.py`: Generates the Privacy-Humanity Pareto frontier, Static vs. Adaptive Re-ID gap, and motor-manifold diagnostic plots.
+- `tests/`: Unit tests verifying strict causality (zero future Jacobian), kinematic identities, rollover malleability, and session-disjoint splits.
 
 ## Usage
 
