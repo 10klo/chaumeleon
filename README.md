@@ -6,13 +6,13 @@ This project implements a lightweight, strictly causal neural cloaker that buffe
 
 ## Core Constraints
 
-1. **Strict Raw-Event Causality**: Delays depend only on past events and current buffer lag, preserving character typing order, positive hold durations, and exact recomputed kinematic identities:
-
-   $$
-   \delta_i \in [0, \delta_{\max}], \qquad b_i = \tilde{t}_{i-1} - t_{i-1}, \qquad \widetilde{DD}_k = \tilde{H}_k + \widetilde{UD}_k
-   $$
+1. **Strict Raw-Event Causality**: Delays depend only on past events and current buffer lag, preserving character typing order, positive hold durations, and exact recomputed kinematic identities.
 2. **Human-Manifold Preservation**: Evaluated against both a multi-scale derivative CNN bot detector and an external unseen LightGBM kinematic auditor, alongside non-neural causal baselines (uniform jitter, half-normal jitter, and fixed-tick quantization).
 3. **Mandatory Adaptive Adversary Evaluation**: Every defense is audited on strictly session-disjoint held-out sessions by training brand-new adaptive user identifiers (BiGRU, 1D-CNN, and LightGBM) and an adaptive bot detector from scratch on cloaked traces.
+
+```math
+\delta_i \in [0, \delta_{\max}], \qquad b_i = \tilde{t}_{i-1} - t_{i-1}, \qquad \widetilde{DD}_k = \tilde{H}_k + \widetilde{UD}_k
+```
 
 ## Repository Layout
 
