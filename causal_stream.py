@@ -215,11 +215,12 @@ def compute_causal_pin_weights(
     device = raw_times.device
     dtype = raw_times.dtype
 
-    dt = torch.zeros(B, T, device=device, dtype=dtype)
+    dt = torch.full((B, T), eps_min, device=device, dtype=dtype)
     dt[:, 1:] = (raw_times[:, 1:] - raw_times[:, :-1]).clamp(min=eps_min)
     dxy = torch.zeros(B, T, 2, device=device, dtype=dtype)
     dxy[:, 1:] = raw_xy[:, 1:] - raw_xy[:, :-1]
     inst_speed = torch.sqrt(dxy.pow(2).sum(dim=-1) + 1e-8) / dt  # [B, T] px/s
+    inst_speed[:, 0] = 0.0
 
     ema_list = []
     ema_v = torch.zeros(B, device=device, dtype=dtype)
@@ -283,15 +284,25 @@ def recompute_mouse_features(
     da[:, 1:] = a[:, 1:] - a[:, :-1]
     jerk = da / dt
 
+    # Smooth signed log-compression (asinh) prevents duplicate-tick spikes from blowing up neural stds
+    dx_log = torch.asinh(dxy[..., 0] / 10.0)
+    dy_log = torch.asinh(dxy[..., 1] / 10.0)
+    vx_log = torch.asinh(vx / 200.0)
+    vy_log = torch.asinh(vy / 200.0)
+    v_log = torch.asinh(v / 200.0)
+    a_log = torch.asinh(a / 2000.0)
+    kappa_log = torch.asinh(kappa / 0.05)
+    jerk_log = torch.asinh(jerk / 20000.0)
+
     click_seq = is_click[:, 1:].to(dtype=dt.dtype)
     id_seq = torch.stack(
-        [dt, dxy[..., 0], dxy[..., 1], vx, vy, v, a, click_seq], dim=-1
+        [dt, dx_log, dy_log, vx_log, vy_log, v_log, a_log, click_seq], dim=-1
     )  # [B, T-1, 8]
 
     d1_dt, d2_dt = finite_diffs(dt.unsqueeze(-1))
     bot_kin = torch.cat(
         [
-            torch.stack([dt, v, a, kappa, jerk], dim=-1),
+            torch.stack([dt, v_log, a_log, kappa_log, jerk_log], dim=-1),
             d1_dt,
             d2_dt,
         ],
@@ -305,6 +316,8 @@ def recompute_mouse_features(
         "a": a,
         "kappa": kappa,
         "jerk": jerk,
+        "v_log": v_log,
+        "jerk_log": jerk_log,
         "id_seq": id_seq,
         "bot_kin": bot_kin,
     }

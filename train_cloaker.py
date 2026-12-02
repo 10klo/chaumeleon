@@ -976,7 +976,12 @@ def pretrain_mouse_discriminators(
             hf = apply_mouse_uncloaked(rt, xy, ck, eps_min=cfg.eps_min_sec)
             bf = generate_synthetic_mouse_bot_batch(rt, xy, ck, eps_min=cfg.eps_min_sec)
             bk = torch.cat([hf["bot_kin"], bf["bot_kin"]], dim=0)
-            tgt = torch.cat([torch.ones(rt.size(0), device=device), torch.zeros(rt.size(0), device=device)])
+            tgt = torch.cat(
+                [
+                    torch.full((rt.size(0),), 0.95, device=device),
+                    torch.full((rt.size(0),), 0.05, device=device),
+                ]
+            )
             loss = F.binary_cross_entropy_with_logits(f_bot(bk, stats), tgt)
             opt_bot.zero_grad()
             loss.backward()
@@ -1085,6 +1090,7 @@ def compute_mouse_cloaker_losses(
     feats_alt: Dict[str, Tensor] | None = None,
     z1: Tensor | None = None,
     z2: Tensor | None = None,
+    bot_thresh: float = 0.0,
 ) -> Tuple[Tensor, Dict[str, float]]:
     id_logits = f_id(feats["id_seq"], stats)
     l_id = (-F.log_softmax(id_logits, dim=-1).mean(dim=-1) - math.log(cfg.num_users)).mean()
@@ -1096,7 +1102,10 @@ def compute_mouse_cloaker_losses(
         l_id_tot = l_id
 
     bot_logits = f_bot(feats["bot_kin"], stats)
-    l_human = F.binary_cross_entropy_with_logits(bot_logits, torch.ones_like(bot_logits))
+    l_human = (
+        F.binary_cross_entropy_with_logits(bot_logits, torch.ones_like(bot_logits))
+        + 0.5 * F.softplus(bot_thresh + 0.5 - bot_logits).mean()
+    )
     if shadow_bot is not None:
         s_bl = shadow_bot(feats["bot_kin"], stats)
         l_human_tot = l_human + cfg.adv_bot_weight * F.binary_cross_entropy_with_logits(s_bl, torch.ones_like(s_bl))
@@ -1106,13 +1115,14 @@ def compute_mouse_cloaker_losses(
     lag_norm = feats["realized_lag"] / cfg.lat_scale_sec
     l_lat = lag_norm.mean() + cfg.alpha_p95 * torch.quantile(lag_norm.reshape(-1), 0.95)
 
-    bk_norm = 10.0 * torch.tanh(((feats["bot_kin"] - stats.bot_kin_mean) / stats.bot_kin_std).reshape(-1, 7) / 10.0)
+    bk_norm = ((feats["bot_kin"] - stats.bot_kin_mean) / stats.bot_kin_std).reshape(-1, 7)
+    bk_norm = 15.0 * torch.tanh(bk_norm / 15.0)
     bk_mean = bk_norm.mean(dim=0)
     bk_var = bk_norm.var(dim=0, unbiased=False)
     bk_corr = (bk_norm.T @ bk_norm) / float(bk_norm.size(0))
     coral = (bk_corr - stats.bot_kin_corr).pow(2).mean()
-    v_err = 5.0 * torch.tanh(((feats["v"].std(dim=1, unbiased=False) - stats.within_v_std) / stats.within_v_std.clamp(min=10.0)) / 5.0)
-    j_err = 5.0 * torch.tanh(((feats["jerk"].std(dim=1, unbiased=False) - stats.within_j_std) / stats.within_j_std.clamp(min=100.0)) / 5.0)
+    v_err = (feats["v_log"].std(dim=1, unbiased=False) - stats.within_v_std) / stats.within_v_std.clamp(min=0.05)
+    j_err = (feats["jerk_log"].std(dim=1, unbiased=False) - stats.within_j_std) / stats.within_j_std.clamp(min=0.05)
     l_var = bk_mean.pow(2).mean() + (bk_var - 1.0).pow(2).mean() + 2.0 * coral + v_err.pow(2).mean() + 0.5 * j_err.pow(2).mean()
 
     l_ms = torch.zeros((), device=bk_norm.device, dtype=bk_norm.dtype)
@@ -1279,7 +1289,7 @@ def train_single_mouse_cloaker(
                 feats, f_id, f_bot, stats, cfg, lambda_id, lambda_lat,
                 shadow_id if in_adv_phase else None,
                 shadow_bot if in_adv_phase else None,
-                feats_alt, z1, z2,
+                feats_alt, z1, z2, bot_thresh=bot_thresh,
             )
             opt_g.zero_grad()
             loss.backward()

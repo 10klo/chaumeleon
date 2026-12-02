@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import numpy as np
+import pandas as pd
 import torch
 
-from data import load_balabit_splits, load_sapimouse_splits
+from baselines import generate_synthetic_mouse_bot_batch
+from causal_stream import compute_causal_pin_weights
+from data import _extract_mouse_windows, load_balabit_splits, load_sapimouse_splits
 from models import CausalMouseCloakerGRU
 
 
@@ -91,16 +95,79 @@ def test_mouse_end_to_end_gradient_flow():
         assert p.grad.abs().sum().item() > 0.0, f"Zero grad on {name}"
 
 
+def test_mouse_velocity_pinning_decays_when_slow():
+    """Fitts's-Law velocity pinning must smoothly decay near 0 when slow and stay >0.9 when fast."""
+    T = 60
+    dt = torch.full((1, T), 0.010)
+    dt[:, 0] = 0.0
+    rt = torch.cumsum(dt, dim=1)
+
+    # First 30 steps: fast ballistic motion (800 px/s -> 8 px per 10 ms)
+    # Next 30 steps: slow target homing (5 px/s -> 0.05 px per 10 ms)
+    dx = torch.zeros(1, T)
+    dx[:, 1:30] = 8.0
+    dx[:, 30:] = 0.05
+    xy = torch.stack([torch.cumsum(dx, dim=1), torch.zeros(1, T)], dim=-1)
+    ck = torch.zeros(1, T, dtype=torch.long)
+    ck[:, 55] = 1
+
+    pin_w = compute_causal_pin_weights(rt, xy, ck, eps_min=0.001, v_thresh=60.0, gamma=0.05)
+    assert torch.isfinite(pin_w).all()
+    assert pin_w[0, 15].item() > 0.9, f"Expected fast ballistic pin_w > 0.9, got {pin_w[0, 15].item()}"
+    assert pin_w[0, 50].item() < 0.1, f"Expected slow homing pin_w < 0.1, got {pin_w[0, 50].item()}"
+    assert pin_w[0, 55].item() == 0.0, "Click event must have exact 0.0 pin weight"
+
+    cloaker = CausalMouseCloakerGRU(hidden_dim=32, z_dim=4, delta_max_sec=0.060, r_max_px=12.0, eps_min=0.001)
+    cloaker.eval()
+    with torch.no_grad():
+        out = cloaker(rt, xy, ck)
+    assert out["pin_weights"][0, 15].item() > 0.9
+    assert out["pin_weights"][0, 50].item() < 0.1
+    assert out["spatial_offsets"][0, 55].abs().max().item() == 0.0
+
+
+def test_mouse_duplicate_timestamp_coalescing():
+    """Duplicate timestamps must be coalesced while preserving click events and Euclidean path length."""
+    n = 140
+    ts = np.arange(n, dtype=np.float64) * 0.010
+    # Inject duplicate timestamp bursts (including a click inside one burst)
+    ts[21] = ts[20]
+    ts[22] = ts[20]
+    ts[51] = ts[50]
+    x = np.arange(n, dtype=np.float64) * 2.0
+    y = np.arange(n, dtype=np.float64) * 2.0
+    state = np.array(["Move"] * n, dtype=object)
+    state[21] = "Pressed"
+
+    df = pd.DataFrame({"client timestamp": ts, "x": x, "y": y, "state": state})
+    w_t, w_xy, w_ck = _extract_mouse_windows(df, window_events=128)
+    assert len(w_t) == 1
+    assert np.all(np.diff(w_t[0]) >= 1e-4 - 1e-7), "Duplicate timestamps were not coalesced"
+    assert w_ck[0, 20] == 1, "Click flag inside coalesced burst was lost"
+
+
 def test_sapimouse_and_balabit_loaders():
-    """Verify SapiMouse (120 users) and Balabit (10 users) load cleanly with origin-shifted windows."""
+    """Verify SapiMouse (120 users) and Balabit (10 users) load cleanly with well-conditioned stats."""
     s_ds, s_st, s_u = load_sapimouse_splits()
     assert s_u == 120
     assert len(s_ds["train"]) > 1000 and len(s_ds["val"]) > 200 and len(s_ds["test"]) > 500
     assert torch.allclose(s_ds["train"].raw_xy[:, 0, :], torch.zeros(len(s_ds["train"]), 2))
     assert torch.isfinite(s_st.bot_kin_std).all()
+    assert s_st.id_seq_std.max().item() < 20.0, f"SapiMouse id_seq_std blew up: {s_st.id_seq_std}"
+    assert s_st.bot_kin_std.max().item() < 20.0, f"SapiMouse bot_kin_std blew up: {s_st.bot_kin_std}"
 
     b_ds, b_st, b_u = load_balabit_splits()
     assert b_u == 10
     assert len(b_ds["train"]) > 500 and len(b_ds["val"]) > 100 and len(b_ds["test"]) > 100
     assert torch.allclose(b_ds["train"].raw_xy[:, 0, :], torch.zeros(len(b_ds["train"]), 2))
     assert torch.isfinite(b_st.bot_kin_std).all()
+    assert b_st.id_seq_std.max().item() < 20.0, f"Balabit id_seq_std blew up: {b_st.id_seq_std}"
+    assert b_st.bot_kin_std.max().item() < 20.0, f"Balabit bot_kin_std blew up: {b_st.bot_kin_std}"
+
+    # Verify synthetic bots have non-zero timing variance (no trivial d1_dt == 0 shortcut)
+    torch.manual_seed(0)
+    bot_feats = generate_synthetic_mouse_bot_batch(
+        s_ds["train"].raw_times[:64], s_ds["train"].raw_xy[:64], s_ds["train"].is_click[:64]
+    )
+    d1_dt = bot_feats["bot_kin"][..., 5]
+    assert d1_dt.abs().mean().item() > 1e-4, "Synthetic bots still have degenerate constant dt!"

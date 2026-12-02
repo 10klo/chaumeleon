@@ -310,6 +310,28 @@ def _extract_mouse_windows(
     ts, x, y, state = ts[order], x[order], y[order], state[order]
     is_click = np.isin(state, ["Pressed", "Released"]).astype(np.int64)
 
+    # Coalesce duplicate / sub-0.1ms OS timestamp bursts while preserving click flags
+    if len(ts) > 1:
+        new_grp = np.empty(len(ts), dtype=bool)
+        new_grp[0] = True
+        new_grp[1:] = (ts[1:] - ts[:-1]) >= 1e-4
+        if not new_grp.all():
+            grp_starts = np.flatnonzero(new_grp)
+            grp_ends = np.empty_like(grp_starts)
+            grp_ends[:-1] = grp_starts[1:] - 1
+            grp_ends[-1] = len(ts) - 1
+            ts = ts[grp_ends]
+            x = x[grp_ends]
+            y = y[grp_ends]
+            is_click = np.maximum.reduceat(is_click, grp_starts)
+
+    if len(ts) < window_events:
+        return (
+            np.zeros((0, window_events), dtype=np.float32),
+            np.zeros((0, window_events, 2), dtype=np.float32),
+            np.zeros((0, window_events), dtype=np.int64),
+        )
+
     # Split at idle gaps > max_gap_sec
     dts = np.diff(ts, prepend=ts[0])
     split_idx = np.where(dts > max_gap_sec)[0]
@@ -322,7 +344,7 @@ def _extract_mouse_windows(
         for start in range(s, e - window_events + 1, window_events):
             end = start + window_events
             w_xy = np.stack([x[start:end] - x[start], y[start:end] - y[start]], axis=-1)
-            path_len = float(np.sqrt(np.diff(w_xy, axis=0) ** 2 + 1e-8).sum())
+            path_len = float(np.sqrt((np.diff(w_xy, axis=0) ** 2).sum(axis=-1) + 1e-8).sum())
             if path_len < min_path_px:
                 continue
             w_t = ts[start:end] - ts[start]
@@ -414,8 +436,8 @@ def compute_mouse_train_stats(train_ds: MouseTrajectoryDataset, eps_min: float =
         bot_kin_mean=bk_mean,
         bot_kin_std=bk_std,
         bot_kin_corr=bk_corr,
-        within_v_std=feats["v"].std(dim=1, unbiased=False).mean(),
-        within_j_std=feats["jerk"].std(dim=1, unbiased=False).mean(),
+        within_v_std=feats["v_log"].std(dim=1, unbiased=False).mean(),
+        within_j_std=feats["jerk_log"].std(dim=1, unbiased=False).mean(),
         v_mean=feats["v"].mean(),
     )
 

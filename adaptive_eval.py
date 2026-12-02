@@ -667,6 +667,13 @@ def train_adaptive_mouse_bot_detector(
     epochs: int = 30,
     batch_size: int = 64,
 ) -> Tuple[float, float]:
+    if (
+        uncloaked_train["bot_kin"].size(0) == 0
+        or cloaked_train["bot_kin"].size(0) == 0
+        or uncloaked_val["bot_kin"].size(0) == 0
+        or uncloaked_test["bot_kin"].size(0) == 0
+    ):
+        return 0.5, 0.0
     model = MouseBotDiscriminatorCNN(branch_channels=48, dropout=0.2).to(device)
     x_bk = torch.cat([uncloaked_train["bot_kin"], cloaked_train["bot_kin"]], dim=0).to(device)
     y = torch.cat(

@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -407,6 +407,115 @@ class MouseBotDiscriminatorCNN(nn.Module):
         return self.head(self.norm(self.stem(x))).squeeze(-1)
 
 
+@torch.jit.script
+def _causal_ema_1d(x: Tensor, alpha: float) -> Tensor:
+    """Strictly causal 1D exponential moving average along time dimension [B, T]."""
+    B, T = x.shape
+    ema_v = torch.zeros(B, device=x.device, dtype=x.dtype)
+    out = torch.empty_like(x)
+    one_m = 1.0 - alpha
+    for i in range(T):
+        ema_v = alpha * x[:, i] + one_m * ema_v
+        out[:, i] = ema_v
+    return out
+
+
+@torch.jit.script
+def _gru_cell_step(
+    x: Tensor,
+    h: Tensor,
+    w_ih: Tensor,
+    w_hh: Tensor,
+    b_ih: Tensor,
+    b_hh: Tensor,
+) -> Tensor:
+    gi = F.linear(x, w_ih, b_ih)
+    gh = F.linear(h, w_hh, b_hh)
+    i_r, i_z, i_n = gi.chunk(3, dim=1)
+    h_r, h_z, h_n = gh.chunk(3, dim=1)
+    resetgate = torch.sigmoid(i_r + h_r)
+    inputgate = torch.sigmoid(i_z + h_z)
+    newgate = torch.tanh(i_n + resetgate * h_n)
+    return newgate + inputgate * (h - newgate)
+
+
+@torch.jit.script
+def _mouse_cloaker_rollout(
+    raw_times: Tensor,
+    static_proj: Tensor,
+    pin_w: Tensor,
+    h1: Tensor,
+    h2: Tensor,
+    w_rec: Tensor,
+    c1_wih: Tensor,
+    c1_whh: Tensor,
+    c1_bih: Tensor,
+    c1_bhh: Tensor,
+    c2_wih: Tensor,
+    c2_whh: Tensor,
+    c2_bih: Tensor,
+    c2_bhh: Tensor,
+    out_w: Tensor,
+    out_b: Tensor,
+    delta_max_sec: float,
+    r_max_px: float,
+    eps_min: float,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """TorchScript-compiled 128-step causal mouse cloaker rollout."""
+    B, T = raw_times.shape
+    device = raw_times.device
+    dtype = raw_times.dtype
+    inv_rmax = 1.0 / max(r_max_px, 1.0)
+
+    prev_lag = torch.zeros(B, device=device, dtype=dtype)
+    prev_emitted = torch.zeros(B, device=device, dtype=dtype)
+    prev_dp = torch.zeros(B, 2, device=device, dtype=dtype)
+
+    deltas_l: List[Tensor] = []
+    emitted_l: List[Tensor] = []
+    lags_l: List[Tensor] = []
+    spatial_l: List[Tensor] = []
+
+    for i in range(T):
+        rec_in = torch.cat([(prev_lag * 20.0).unsqueeze(-1), prev_dp * inv_rmax], dim=-1)
+        x_emb = F.gelu(static_proj[:, i, :] + F.linear(rec_in, w_rec))
+        h1 = _gru_cell_step(x_emb, h1, c1_wih, c1_whh, c1_bih, c1_bhh)
+        h2 = _gru_cell_step(h1, h2, c2_wih, c2_whh, c2_bih, c2_bhh)
+        out = F.linear(h2, out_w, out_b)
+
+        if delta_max_sec > 0.0:
+            delta_i = delta_max_sec * torch.tanh(F.softplus(out[:, 0]))
+        else:
+            delta_i = torch.zeros(B, device=device, dtype=dtype)
+
+        cand_t = raw_times[:, i] + delta_i
+        if i == 0:
+            emitted_i = cand_t
+        else:
+            emitted_i = torch.maximum(cand_t, prev_emitted + eps_min)
+        lag_i = emitted_i - raw_times[:, i]
+
+        s_raw = out[:, 1:3]
+        s_norm = torch.sqrt(s_raw.pow(2).sum(dim=-1, keepdim=True) + 1e-8)
+        dp_i = (r_max_px * torch.tanh(s_norm) * (s_raw / s_norm)) * pin_w[:, i].unsqueeze(-1)
+
+        deltas_l.append(delta_i)
+        emitted_l.append(emitted_i)
+        lags_l.append(lag_i)
+        spatial_l.append(dp_i)
+
+        prev_emitted = emitted_i
+        prev_lag = lag_i
+        prev_dp = dp_i
+
+    return (
+        torch.stack(deltas_l, dim=1),
+        torch.stack(emitted_l, dim=1),
+        torch.stack(lags_l, dim=1),
+        torch.stack(spatial_l, dim=1),
+    )
+
+
 class CausalMouseCloakerGRU(nn.Module):
     """Strictly causal 2-layer unidirectional GRUCell cloaker for 2D mouse trajectories.
 
@@ -462,17 +571,33 @@ class CausalMouseCloakerGRU(nn.Module):
         else:
             z = torch.empty(B, 0, device=device, dtype=dtype)
 
-        raw_dt = torch.zeros_like(raw_times)
+        raw_dt = torch.full_like(raw_times, self.eps_min)
         raw_dt[:, 1:] = (raw_times[:, 1:] - raw_times[:, :-1]).clamp(min=self.eps_min)
         raw_dxy = torch.zeros_like(raw_xy)
         raw_dxy[:, 1:] = raw_xy[:, 1:] - raw_xy[:, :-1]
-        inst_speed = torch.sqrt(raw_dxy.pow(2).sum(dim=-1) + 1e-8) / raw_dt.clamp(min=self.eps_min)
+        inst_speed = torch.sqrt(raw_dxy.pow(2).sum(dim=-1) + 1e-8) / raw_dt
+        inst_speed[:, 0] = 0.0
+        ema_speed = _causal_ema_1d(inst_speed, 0.35)
         click_f = is_click.to(dtype=dtype).unsqueeze(-1)
 
-        # Precompute strictly causal pin weights from past speeds & clicks
-        pin_w = compute_causal_pin_weights(
-            raw_times, raw_xy, is_click, eps_min=self.eps_min, v_thresh=self.v_thresh, gamma=self.gamma
+        # Strictly causal Fitts's-Law velocity pinning + hard click pinning
+        vel_gate = torch.sigmoid(self.gamma * (ema_speed - self.v_thresh))
+        pin_w = vel_gate * (1.0 - is_click.to(dtype=dtype)).clamp(0.0, 1.0)
+
+        # Precompute strictly causal static step projections in one batched matmul
+        z_rep = z.unsqueeze(1).expand(B, T, self.z_dim) if self.z_dim > 0 else torch.empty(B, T, 0, device=device, dtype=dtype)
+        static_in = torch.cat(
+            [
+                (raw_dt / 0.02).unsqueeze(-1),
+                torch.asinh(raw_dxy / 20.0),
+                click_f,
+                torch.log1p(ema_speed / 500.0).unsqueeze(-1),
+                z_rep,
+            ],
+            dim=-1,
         )
+        static_proj = F.linear(static_in, self.in_proj.weight[:, :-3], self.in_proj.bias)
+        w_rec = self.in_proj.weight[:, -3:]
 
         if self.z_dim > 0 and self.z_init1 is not None and self.z_init2 is not None:
             h1 = torch.tanh(self.z_init1(z))
@@ -481,57 +606,27 @@ class CausalMouseCloakerGRU(nn.Module):
             h1 = torch.zeros(B, self.hidden_dim, device=device, dtype=dtype)
             h2 = torch.zeros(B, self.hidden_dim, device=device, dtype=dtype)
 
-        prev_lag = torch.zeros(B, device=device, dtype=dtype)
-        prev_emitted = torch.zeros(B, device=device, dtype=dtype)
-        prev_dp = torch.zeros(B, 2, device=device, dtype=dtype)
-        ema_v = torch.zeros(B, device=device, dtype=dtype)
-
-        deltas_l, emitted_l, lags_l, spatial_l = [], [], [], []
-        for i in range(T):
-            ema_v = 0.35 * inst_speed[:, i] + 0.65 * ema_v
-            step_in = torch.cat(
-                [
-                    (raw_dt[:, i] / 0.02).unsqueeze(-1),
-                    raw_dxy[:, i] / 20.0,
-                    click_f[:, i],
-                    (prev_lag / 0.05).unsqueeze(-1),
-                    prev_dp / max(self.r_max_px, 1.0),
-                    (ema_v / 1000.0).unsqueeze(-1),
-                    z,
-                ],
-                dim=-1,
-            )
-            x_emb = F.gelu(self.in_proj(step_in))
-            h1 = self.cell1(x_emb, h1)
-            h2 = self.cell2(h1, h2)
-            out = self.out_head(h2)
-
-            if self.delta_max_sec > 0.0:
-                delta_i = self.delta_max_sec * torch.tanh(F.softplus(out[:, 0]))
-            else:
-                delta_i = torch.zeros(B, device=device, dtype=dtype)
-
-            cand_t = raw_times[:, i] + delta_i
-            emitted_i = cand_t if i == 0 else torch.maximum(cand_t, prev_emitted + self.eps_min)
-            lag_i = emitted_i - raw_times[:, i]
-
-            s_raw = out[:, 1:3]
-            s_norm = torch.sqrt(s_raw.pow(2).sum(dim=-1, keepdim=True) + 1e-8)
-            dp_i = (self.r_max_px * torch.tanh(s_norm) * (s_raw / s_norm)) * pin_w[:, i].unsqueeze(-1)
-
-            deltas_l.append(delta_i)
-            emitted_l.append(emitted_i)
-            lags_l.append(lag_i)
-            spatial_l.append(dp_i)
-
-            prev_emitted = emitted_i
-            prev_lag = lag_i
-            prev_dp = dp_i
-
-        deltas = torch.stack(deltas_l, dim=1)
-        emitted_times = torch.stack(emitted_l, dim=1)
-        realized_lag = torch.stack(lags_l, dim=1)
-        spatial_offsets = torch.stack(spatial_l, dim=1)
+        deltas, emitted_times, realized_lag, spatial_offsets = _mouse_cloaker_rollout(
+            raw_times,
+            static_proj,
+            pin_w,
+            h1,
+            h2,
+            w_rec,
+            self.cell1.weight_ih,
+            self.cell1.weight_hh,
+            self.cell1.bias_ih,
+            self.cell1.bias_hh,
+            self.cell2.weight_ih,
+            self.cell2.weight_hh,
+            self.cell2.bias_ih,
+            self.cell2.bias_hh,
+            self.out_head.weight,
+            self.out_head.bias,
+            self.delta_max_sec,
+            self.r_max_px,
+            self.eps_min,
+        )
         emitted_xy = raw_xy + spatial_offsets
 
         feats = recompute_mouse_features(emitted_times, emitted_xy, is_click, eps_min=self.eps_min)

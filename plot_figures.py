@@ -25,6 +25,7 @@ from baselines import (
     apply_mouse_quantization,
     apply_mouse_uncloaked,
     apply_uncloaked,
+    generate_bezier_mouse_bot_batch,
 )
 from config import (
     DEFAULT_DATA_DIR,
@@ -327,13 +328,17 @@ def plot_figure3_mouse_manifold(
     cfg = TrackBConfig(track=track, num_users=n_users)
     test_loader = DataLoader(datasets["test"], batch_size=256, shuffle=False)
 
-    stoch = df[df["family"] == "causal_cloaker_stoch"]
+    stoch = df[df["family"] == "causal_cloaker_stoch"].copy()
     if stoch.empty:
         return
-    stoch_agg = stoch.groupby("name", as_index=False).mean(numeric_only=True)
+    if "config_key" not in stoch.columns:
+        stoch["config_key"] = stoch["name"]
+    stoch["config_key"] = stoch["config_key"].fillna(stoch["name"])
+    stoch_agg = stoch.groupby("config_key", as_index=False).mean(numeric_only=True)
     feasible = stoch_agg[stoch_agg["static_bot_fpr"] <= 0.25]
     cand = feasible if not feasible.empty else stoch_agg
-    best_name = cand.loc[cand["adaptive_max_reid_top1"].idxmin(), "name"]
+    best_cfg = cand.loc[cand["adaptive_max_reid_top1"].idxmin(), "config_key"]
+    best_name = str(stoch[stoch["config_key"] == best_cfg].iloc[0]["name"])
 
     summary_path = runs_dir / track / best_name / "train_summary.json"
     ckpt_path = runs_dir / track / best_name / "cloaker_best.pt"
@@ -356,7 +361,13 @@ def plot_figure3_mouse_manifold(
 
     traces: Dict[str, Dict[str, List[np.ndarray]]] = {
         k: {"jerk": [], "v": []}
-        for k in ("Real Human", "Half-Normal Jitter (50ms)", "Fixed-Tick Quant (50ms)", "Causal Cloaker G_theta")
+        for k in (
+            "Real Human",
+            "Quadratic Bezier Bot",
+            "Half-Normal Jitter (50ms)",
+            "Fixed-Tick Quant (50ms)",
+            "Causal Cloaker G_theta",
+        )
     }
     torch.manual_seed(42)
     for b in test_loader:
@@ -365,6 +376,7 @@ def plot_figure3_mouse_manifold(
         ck = b["is_click"].to(device)
         outputs = {
             "Real Human": apply_mouse_uncloaked(rt, xy, ck, cfg.eps_min_sec),
+            "Quadratic Bezier Bot": generate_bezier_mouse_bot_batch(rt, xy, ck, cfg.eps_min_sec),
             "Half-Normal Jitter (50ms)": apply_mouse_halfnormal_jitter(rt, xy, ck, 0.050, 3.0, 0.300, cfg.r_max_px, cfg.eps_min_sec),
             "Fixed-Tick Quant (50ms)": apply_mouse_quantization(rt, xy, ck, 0.050, cfg.eps_min_sec),
             "Causal Cloaker G_theta": cloaker(rt, xy, ck),
@@ -376,6 +388,7 @@ def plot_figure3_mouse_manifold(
     fig, axes = plt.subplots(1, 2, figsize=(12.0, 4.5))
     palette = {
         "Real Human": ("#222222", "-"),
+        "Quadratic Bezier Bot": ("#d62728", "-."),
         "Half-Normal Jitter (50ms)": ("#ff7f0e", "--"),
         "Fixed-Tick Quant (50ms)": ("#9467bd", ":"),
         "Causal Cloaker G_theta": ("#1f77b4", "-"),

@@ -90,7 +90,7 @@ class TrackBConfig:
     z_dim: int = 8
 
     # Optimization
-    batch_size: int = 64
+    batch_size: int = 128
     lr_disc: float = 1e-3
     lr_gen: float = 5e-4
     weight_decay: float = 1e-4
