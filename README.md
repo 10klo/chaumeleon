@@ -24,6 +24,7 @@ This project implements a lightweight, strictly causal neural cloaker that buffe
 - `train_cloaker.py`: Pretraining, two-phase adversarial cloaker training, and resumable sweep runner (`--track cmu`, `--track sapimouse`, `--track balabit`).
 - `adaptive_eval.py`: Full static, unseen, and adaptive retraining evaluation benchmark.
 - `plot_figures.py`: Generates the Privacy-Humanity Pareto frontier, Static vs. Adaptive Re-ID gap, and motor-manifold diagnostic plots.
+- `live_demo.py`: Interactive local FastAPI + browser visualizer for live keystrokes (`.tie5Roanl`) and 2D mouse strokes.
 - `tests/`: Unit tests verifying strict causality (zero future Jacobian), kinematic identities, rollover malleability, spatial/click pinning, and session-disjoint splits.
 
 ## Usage
@@ -48,4 +49,9 @@ python3.12 -m venv .venv
 .venv/bin/python train_cloaker.py --track cmu --sweep pareto --resume
 .venv/bin/python adaptive_eval.py --track cmu --resume
 .venv/bin/python plot_figures.py --track cmu
+```
+
+### Interactive Live Demo
+```bash
+.venv/bin/python live_demo.py --port 7860
 ```
