@@ -21,11 +21,20 @@ from torch.utils.data import DataLoader
 from baselines import (
     apply_fixed_tick_quantization,
     apply_halfnormal_causal_jitter,
+    apply_mouse_halfnormal_jitter,
+    apply_mouse_quantization,
+    apply_mouse_uncloaked,
     apply_uncloaked,
 )
-from config import DEFAULT_DATA_DIR, DEFAULT_FIGURES_DIR, DEFAULT_RUNS_DIR, TrackAConfig
-from data import load_cmu_splits
-from models import CausalCloakerGRU
+from config import (
+    DEFAULT_DATA_DIR,
+    DEFAULT_FIGURES_DIR,
+    DEFAULT_RUNS_DIR,
+    TrackAConfig,
+    TrackBConfig,
+)
+from data import load_balabit_splits, load_cmu_splits, load_sapimouse_splits
+from models import CausalCloakerGRU, CausalMouseCloakerGRU
 from train_cloaker import get_device
 
 
@@ -51,7 +60,7 @@ def _ensure_config_key(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def plot_figure1_pareto(df: pd.DataFrame, out_dir: Path) -> None:
+def plot_figure1_pareto(df: pd.DataFrame, out_dir: Path, track: str = "cmu", num_users: int = 51) -> None:
     """Figure 1: Adaptive User Re-ID Accuracy vs. Bot-Detection FPR Pareto Frontier."""
     df = _ensure_config_key(df)
     agg = (
@@ -80,9 +89,10 @@ def plot_figure1_pareto(df: pd.DataFrame, out_dir: Path) -> None:
         ("bot_stat_mean", "vs. Static Multi-Scale Bot Detector f_bot"),
         ("bot_unseen_mean", "vs. External Unseen LightGBM Bot Auditor"),
     ]
+    chance_pct = 100.0 / max(num_users, 1)
 
     for ax, (bot_col, subtitle) in zip(axes, bot_cols):
-        ax.axvline(100.0 / 51.0, color="#2ca02c", ls="--", lw=1.2, label="Random Chance (1.96%)")
+        ax.axvline(chance_pct, color="#2ca02c", ls="--", lw=1.2, label=f"Random Chance ({chance_pct:.2f}%)")
         ax.axhline(5.0, color="#555555", ls=":", lw=1.2, label="Uncloaked Calibrated FPR (5%)")
 
         for fam, st in styles.items():
@@ -110,14 +120,15 @@ def plot_figure1_pareto(df: pd.DataFrame, out_dir: Path) -> None:
 
     axes[0].set_ylabel("Bot-Detection FPR at 95% TPR (%)  [Lower = Better]")
     axes[1].legend(loc="upper left", frameon=True, framealpha=0.9)
-    fig.suptitle("Figure 1: The Privacy–Humanity Pareto Frontier (Track A: CMU Keystrokes)", fontweight="bold")
+    fig.suptitle(f"Figure 1: The Privacy–Humanity Pareto Frontier ({track})", fontweight="bold")
     fig.tight_layout()
+    prefix = "" if track == "cmu" else f"{track}_"
     for ext in ("png", "pdf"):
-        fig.savefig(out_dir / f"fig1_pareto_frontier.{ext}", bbox_inches="tight")
+        fig.savefig(out_dir / f"{prefix}fig1_pareto_frontier.{ext}", bbox_inches="tight")
     plt.close(fig)
 
 
-def plot_figure2_static_vs_adaptive(df: pd.DataFrame, out_dir: Path) -> None:
+def plot_figure2_static_vs_adaptive(df: pd.DataFrame, out_dir: Path, track: str = "cmu", num_users: int = 51) -> None:
     """Figure 2: Static vs. Adaptive Re-ID Gap exposing deterministic relabeling illusion."""
     df = _ensure_config_key(df)
     groups = []
@@ -168,16 +179,18 @@ def plot_figure2_static_vs_adaptive(df: pd.DataFrame, out_dir: Path) -> None:
         for b, m in zip(bars, means):
             ax.text(b.get_x() + b.get_width() / 2.0, m + 1.5, f"{m:.1f}%", ha="center", va="bottom", fontsize=7.5)
 
-    ax.axhline(100.0 / 51.0, color="#222222", ls="--", lw=1.2, label="Random Chance (1.96%)")
+    chance_pct = 100.0 / max(num_users, 1)
+    ax.axhline(chance_pct, color="#222222", ls="--", lw=1.2, label=f"Random Chance ({chance_pct:.2f}%)")
     ax.set_xticks(x)
     ax.set_xticklabels([name for name, _ in groups])
     ax.set_ylim(0, 108)
     ax.set_ylabel("Session-Disjoint User Re-ID Top-1 Accuracy (%)")
-    ax.set_title("Figure 2: Static vs. Adaptive Re-ID Gap (Track A: CMU Keystrokes)", fontweight="bold")
+    ax.set_title(f"Figure 2: Static vs. Adaptive Re-ID Gap ({track})", fontweight="bold")
     ax.legend(loc="upper right", frameon=True)
     fig.tight_layout()
+    prefix = "" if track == "cmu" else f"{track}_"
     for ext in ("png", "pdf"):
-        fig.savefig(out_dir / f"fig2_static_vs_adaptive_gap.{ext}", bbox_inches="tight")
+        fig.savefig(out_dir / f"{prefix}fig2_static_vs_adaptive_gap.{ext}", bbox_inches="tight")
     plt.close(fig)
 
 
@@ -298,8 +311,99 @@ def plot_figure3_manifold(
     plt.close(fig)
 
 
+@torch.no_grad()
+def plot_figure3_mouse_manifold(
+    df: pd.DataFrame,
+    runs_dir: Path,
+    data_dir: Path,
+    out_dir: Path,
+    device: torch.device,
+    track: str,
+) -> None:
+    """Figure 3 (Track B): Mouse jerk (da/dt) and cursor speed diagnostics."""
+    datasets, _, n_users = (
+        load_sapimouse_splits(data_dir) if track == "sapimouse" else load_balabit_splits(data_dir)
+    )
+    cfg = TrackBConfig(track=track, num_users=n_users)
+    test_loader = DataLoader(datasets["test"], batch_size=256, shuffle=False)
+
+    stoch = df[df["family"] == "causal_cloaker_stoch"]
+    if stoch.empty:
+        return
+    stoch_agg = stoch.groupby("name", as_index=False).mean(numeric_only=True)
+    feasible = stoch_agg[stoch_agg["static_bot_fpr"] <= 0.25]
+    cand = feasible if not feasible.empty else stoch_agg
+    best_name = cand.loc[cand["adaptive_max_reid_top1"].idxmin(), "name"]
+
+    summary_path = runs_dir / track / best_name / "train_summary.json"
+    ckpt_path = runs_dir / track / best_name / "cloaker_best.pt"
+    if not (summary_path.exists() and ckpt_path.exists()):
+        return
+    with open(summary_path, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+
+    cloaker = CausalMouseCloakerGRU(
+        hidden_dim=cfg.cloaker_hidden_dim,
+        z_dim=int(meta["z_dim"]),
+        delta_max_sec=float(meta["delta_max_ms"]) / 1000.0,
+        r_max_px=cfg.r_max_px,
+        eps_min=cfg.eps_min_sec,
+        v_thresh=cfg.pin_v_thresh,
+        gamma=cfg.pin_gamma,
+    ).to(device)
+    cloaker.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
+    cloaker.eval()
+
+    traces: Dict[str, Dict[str, List[np.ndarray]]] = {
+        k: {"jerk": [], "v": []}
+        for k in ("Real Human", "Half-Normal Jitter (50ms)", "Fixed-Tick Quant (50ms)", "Causal Cloaker G_theta")
+    }
+    torch.manual_seed(42)
+    for b in test_loader:
+        rt = b["raw_times"].to(device)
+        xy = b["raw_xy"].to(device)
+        ck = b["is_click"].to(device)
+        outputs = {
+            "Real Human": apply_mouse_uncloaked(rt, xy, ck, cfg.eps_min_sec),
+            "Half-Normal Jitter (50ms)": apply_mouse_halfnormal_jitter(rt, xy, ck, 0.050, 3.0, 0.300, cfg.r_max_px, cfg.eps_min_sec),
+            "Fixed-Tick Quant (50ms)": apply_mouse_quantization(rt, xy, ck, 0.050, cfg.eps_min_sec),
+            "Causal Cloaker G_theta": cloaker(rt, xy, ck),
+        }
+        for label, fdict in outputs.items():
+            traces[label]["jerk"].append(np.log10(np.abs(fdict["jerk"].cpu().numpy().reshape(-1)) + 1.0))
+            traces[label]["v"].append(np.log10(fdict["v"].cpu().numpy().reshape(-1) + 1.0))
+
+    fig, axes = plt.subplots(1, 2, figsize=(12.0, 4.5))
+    palette = {
+        "Real Human": ("#222222", "-"),
+        "Half-Normal Jitter (50ms)": ("#ff7f0e", "--"),
+        "Fixed-Tick Quant (50ms)": ("#9467bd", ":"),
+        "Causal Cloaker G_theta": ("#1f77b4", "-"),
+    }
+    for label, (col, ls) in palette.items():
+        j_vals = np.concatenate(traces[label]["jerk"])
+        v_vals = np.concatenate(traces[label]["v"])
+        axes[0].hist(j_vals, bins=60, range=(1, 8), density=True, histtype="step", lw=1.8, ls=ls, color=col, label=label)
+        axes[1].hist(v_vals, bins=60, range=(0, 5), density=True, histtype="step", lw=1.8, ls=ls, color=col, label=label)
+
+    axes[0].set_title("Mouse Jerk (log10 |da/dt|) Distribution")
+    axes[0].set_xlabel("log10(|Jerk| + 1)  (px/s^3)")
+    axes[0].set_ylabel("Density")
+    axes[0].legend(fontsize=8)
+    axes[1].set_title("Cursor Speed (log10 v) Distribution")
+    axes[1].set_xlabel("log10(Speed + 1)  (px/s)")
+    axes[1].set_ylabel("Density")
+    axes[1].legend(fontsize=8)
+    fig.suptitle(f"Figure 3: Motor-Manifold Diagnostics ({track}: {best_name})", fontweight="bold")
+    fig.tight_layout()
+    for ext in ("png", "pdf"):
+        fig.savefig(out_dir / f"{track}_fig3_manifold_diagnostics.{ext}", bbox_inches="tight")
+    plt.close(fig)
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Plot Experiment II Figures 1-3.")
+    p.add_argument("--track", type=str, default="cmu", choices=["cmu", "sapimouse", "balabit"])
     p.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
     p.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     p.add_argument("--figures-dir", type=Path, default=DEFAULT_FIGURES_DIR)
@@ -310,16 +414,20 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     args.figures_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = args.runs_dir / "cmu" / "adaptive_benchmark.csv"
+    csv_path = args.runs_dir / args.track / "adaptive_benchmark.csv"
     if not csv_path.exists():
         raise FileNotFoundError(f"Benchmark CSV not found: {csv_path}")
 
     df = pd.read_csv(csv_path)
     device = get_device(args.device)
-    plot_figure1_pareto(df, args.figures_dir)
-    plot_figure2_static_vs_adaptive(df, args.figures_dir)
-    plot_figure3_manifold(df, args.runs_dir, args.data_dir, args.figures_dir, device)
-    print(f"Saved Figures 1-3 to {args.figures_dir}")
+    n_users = 51 if args.track == "cmu" else (120 if args.track == "sapimouse" else 10)
+    plot_figure1_pareto(df, args.figures_dir, track=args.track, num_users=n_users)
+    plot_figure2_static_vs_adaptive(df, args.figures_dir, track=args.track, num_users=n_users)
+    if args.track == "cmu":
+        plot_figure3_manifold(df, args.runs_dir, args.data_dir, args.figures_dir, device)
+    else:
+        plot_figure3_mouse_manifold(df, args.runs_dir, args.data_dir, args.figures_dir, device, args.track)
+    print(f"Saved Figures 1-3 ({args.track}) to {args.figures_dir}")
 
 
 if __name__ == "__main__":

@@ -6,14 +6,19 @@ import os
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
 import torch
 from torch.utils.data import Dataset
 
-from config import CMU_DATASET_URL, DEFAULT_DATA_DIR
+from config import (
+    BALABIT_DATASET_URL,
+    CMU_DATASET_URL,
+    DEFAULT_DATA_DIR,
+    SAPIMOUSE_DATASET_URL,
+)
 
 
 def download_cmu_dataset(data_dir: Path = DEFAULT_DATA_DIR) -> Path:
@@ -260,3 +265,287 @@ def compute_cmu_train_stats(train_ds: CMUKeystrokeDataset, eps_min: float = 0.00
         dt_kin_mean=dt_kin.mean(dim=(0, 1), keepdim=True),
         dt_kin_std=dt_kin.std(dim=(0, 1), keepdim=True).clamp(min=1e-4),
     )
+
+
+def _download_zip(url: str, dest_path: Path) -> Path:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if dest_path.exists() and dest_path.stat().st_size > 1_000_000:
+        return dest_path
+    tmp_path = dest_path.with_suffix(".zip.tmp")
+    urllib.request.urlretrieve(url, tmp_path)
+    os.replace(tmp_path, dest_path)
+    return dest_path
+
+
+def _extract_mouse_windows(
+    df: pd.DataFrame,
+    ts_scale: float = 1.0,
+    window_events: int = 128,
+    max_gap_sec: float = 2.0,
+    min_path_px: float = 40.0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Segment one mouse session DataFrame into active fixed-length 128-event windows."""
+    if df.empty or len(df) < window_events:
+        return (
+            np.zeros((0, window_events), dtype=np.float32),
+            np.zeros((0, window_events, 2), dtype=np.float32),
+            np.zeros((0, window_events), dtype=np.int64),
+        )
+
+    ts = pd.to_numeric(df["client timestamp"], errors="coerce").to_numpy(dtype=np.float64) * ts_scale
+    x = pd.to_numeric(df["x"], errors="coerce").to_numpy(dtype=np.float64)
+    y = pd.to_numeric(df["y"], errors="coerce").to_numpy(dtype=np.float64)
+    state = df["state"].astype(str).to_numpy()
+
+    valid = np.isfinite(ts) & np.isfinite(x) & np.isfinite(y)
+    ts, x, y, state = ts[valid], x[valid], y[valid], state[valid]
+    if len(ts) < window_events:
+        return (
+            np.zeros((0, window_events), dtype=np.float32),
+            np.zeros((0, window_events, 2), dtype=np.float32),
+            np.zeros((0, window_events), dtype=np.int64),
+        )
+
+    order = np.argsort(ts, kind="mergesort")
+    ts, x, y, state = ts[order], x[order], y[order], state[order]
+    is_click = np.isin(state, ["Pressed", "Released"]).astype(np.int64)
+
+    # Split at idle gaps > max_gap_sec
+    dts = np.diff(ts, prepend=ts[0])
+    split_idx = np.where(dts > max_gap_sec)[0]
+    bounds = [0] + split_idx.tolist() + [len(ts)]
+
+    rt_list, xy_list, clk_list = [], [], []
+    for s, e in zip(bounds[:-1], bounds[1:]):
+        if e - s < window_events:
+            continue
+        for start in range(s, e - window_events + 1, window_events):
+            end = start + window_events
+            w_xy = np.stack([x[start:end] - x[start], y[start:end] - y[start]], axis=-1)
+            path_len = float(np.sqrt(np.diff(w_xy, axis=0) ** 2 + 1e-8).sum())
+            if path_len < min_path_px:
+                continue
+            w_t = ts[start:end] - ts[start]
+            rt_list.append(w_t.astype(np.float32))
+            xy_list.append(w_xy.astype(np.float32))
+            clk_list.append(is_click[start:end])
+
+    if not rt_list:
+        return (
+            np.zeros((0, window_events), dtype=np.float32),
+            np.zeros((0, window_events, 2), dtype=np.float32),
+            np.zeros((0, window_events), dtype=np.int64),
+        )
+    return np.stack(rt_list), np.stack(xy_list), np.stack(clk_list)
+
+
+@dataclass
+class MouseStats:
+    """Training-split population statistics for Track B normalization and L_var matching."""
+
+    id_seq_mean: torch.Tensor   # [1, 1, 8]
+    id_seq_std: torch.Tensor    # [1, 1, 8]
+    bot_kin_mean: torch.Tensor  # [1, 1, 7]
+    bot_kin_std: torch.Tensor   # [1, 1, 7]
+    bot_kin_corr: torch.Tensor  # [7, 7]
+    within_v_std: torch.Tensor  # scalar
+    within_j_std: torch.Tensor  # scalar
+    v_mean: torch.Tensor        # scalar (px/s)
+
+    def to(self, device: torch.device) -> "MouseStats":
+        return MouseStats(
+            id_seq_mean=self.id_seq_mean.to(device),
+            id_seq_std=self.id_seq_std.to(device),
+            bot_kin_mean=self.bot_kin_mean.to(device),
+            bot_kin_std=self.bot_kin_std.to(device),
+            bot_kin_corr=self.bot_kin_corr.to(device),
+            within_v_std=self.within_v_std.to(device),
+            within_j_std=self.within_j_std.to(device),
+            v_mean=self.v_mean.to(device),
+        )
+
+
+class MouseTrajectoryDataset(Dataset):
+    """PyTorch Dataset holding fixed-length mouse trajectory windows."""
+
+    def __init__(
+        self,
+        raw_times: np.ndarray,
+        raw_xy: np.ndarray,
+        is_click: np.ndarray,
+        user_ids: np.ndarray,
+    ) -> None:
+        self.raw_times = torch.from_numpy(raw_times).float()
+        self.raw_xy = torch.from_numpy(raw_xy).float()
+        self.is_click = torch.from_numpy(is_click).long()
+        self.user_ids = torch.from_numpy(user_ids).long()
+
+    def __len__(self) -> int:
+        return self.raw_times.shape[0]
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        return {
+            "raw_times": self.raw_times[idx],
+            "raw_xy": self.raw_xy[idx],
+            "is_click": self.is_click[idx],
+            "user_id": self.user_ids[idx],
+        }
+
+
+def compute_mouse_train_stats(train_ds: MouseTrajectoryDataset, eps_min: float = 0.001) -> MouseStats:
+    """Compute population statistics strictly from the uncloaked mouse Train split."""
+    from causal_stream import apply_causal_delays, recompute_mouse_features
+
+    zeros = torch.zeros_like(train_ds.raw_times)
+    emitted, _ = apply_causal_delays(train_ds.raw_times, zeros, eps_min=eps_min)
+    feats = recompute_mouse_features(emitted, train_ds.raw_xy, train_ds.is_click, eps_min=eps_min)
+
+    id_seq = feats["id_seq"]
+    bot_kin = feats["bot_kin"]
+
+    bk_mean = bot_kin.mean(dim=(0, 1), keepdim=True)
+    bk_std = bot_kin.std(dim=(0, 1), keepdim=True).clamp(min=1e-4)
+    bk_norm = ((bot_kin - bk_mean) / bk_std).reshape(-1, bot_kin.size(-1))
+    bk_corr = (bk_norm.T @ bk_norm) / float(bk_norm.size(0))
+
+    return MouseStats(
+        id_seq_mean=id_seq.mean(dim=(0, 1), keepdim=True),
+        id_seq_std=id_seq.std(dim=(0, 1), keepdim=True).clamp(min=1e-4),
+        bot_kin_mean=bk_mean,
+        bot_kin_std=bk_std,
+        bot_kin_corr=bk_corr,
+        within_v_std=feats["v"].std(dim=1, unbiased=False).mean(),
+        within_j_std=feats["jerk"].std(dim=1, unbiased=False).mean(),
+        v_mean=feats["v"].mean(),
+    )
+
+
+def _assemble_mouse_splits(
+    split_buckets: Dict[str, List[Tuple[np.ndarray, np.ndarray, np.ndarray, int]]],
+    window_events: int = 128,
+) -> Tuple[Dict[str, MouseTrajectoryDataset], MouseStats]:
+    datasets: Dict[str, MouseTrajectoryDataset] = {}
+    for split_name, items in split_buckets.items():
+        if not items:
+            datasets[split_name] = MouseTrajectoryDataset(
+                np.zeros((0, window_events), dtype=np.float32),
+                np.zeros((0, window_events, 2), dtype=np.float32),
+                np.zeros((0, window_events), dtype=np.int64),
+                np.zeros((0,), dtype=np.int64),
+            )
+            continue
+        rts = np.concatenate([x[0] for x in items], axis=0)
+        xys = np.concatenate([x[1] for x in items], axis=0)
+        clks = np.concatenate([x[2] for x in items], axis=0)
+        uids = np.concatenate([np.full(len(x[0]), x[3], dtype=np.int64) for x in items], axis=0)
+        datasets[split_name] = MouseTrajectoryDataset(rts, xys, clks, uids)
+
+    stats = compute_mouse_train_stats(datasets["train"])
+    return datasets, stats
+
+
+def load_sapimouse_splits(
+    data_dir: Path = DEFAULT_DATA_DIR,
+    window_events: int = 128,
+) -> Tuple[Dict[str, MouseTrajectoryDataset], MouseStats, int]:
+    """Load SapiMouse (120 users) with strict S3 (80% train / 20% val) vs S1 (test) splits."""
+    import zipfile
+
+    zip_path = _download_zip(SAPIMOUSE_DATASET_URL, data_dir / "sapimouse.zip")
+    user_files: Dict[str, Dict[str, List[str]]] = {}
+    with zipfile.ZipFile(zip_path) as zf:
+        for name in sorted(zf.namelist()):
+            if not name.endswith(".csv"):
+                continue
+            parts = name.split("/")
+            if len(parts) < 3:
+                continue
+            user = parts[1]
+            bucket = user_files.setdefault(user, {"s3": [], "s1": []})
+            if "1min" in parts[-1]:
+                bucket["s1"].append(name)
+            else:
+                bucket["s3"].append(name)
+
+        users = sorted(
+            user_files.keys(),
+            key=lambda u: (int(u.replace("user", "")) if u.replace("user", "").isdigit() else 9999, u),
+        )
+        buckets: Dict[str, List[Tuple[np.ndarray, np.ndarray, np.ndarray, int]]] = {
+            "train": [],
+            "val": [],
+            "test": [],
+        }
+
+        for uid, u_name in enumerate(users):
+            s3_rt, s3_xy, s3_ck = [], [], []
+            for fname in user_files[u_name]["s3"]:
+                df = pd.read_csv(zf.open(fname))
+                rt, xy, ck = _extract_mouse_windows(df, ts_scale=0.001, window_events=window_events)
+                if len(rt) > 0:
+                    s3_rt.append(rt)
+                    s3_xy.append(xy)
+                    s3_ck.append(ck)
+
+            if s3_rt:
+                rt_all = np.concatenate(s3_rt, axis=0)
+                xy_all = np.concatenate(s3_xy, axis=0)
+                ck_all = np.concatenate(s3_ck, axis=0)
+                n_s3 = len(rt_all)
+                n_tr = max(1, int(round(0.8 * n_s3)))
+                if n_s3 > 1 and n_tr == n_s3:
+                    n_tr = n_s3 - 1
+                buckets["train"].append((rt_all[:n_tr], xy_all[:n_tr], ck_all[:n_tr], uid))
+                if n_tr < n_s3:
+                    buckets["val"].append((rt_all[n_tr:], xy_all[n_tr:], ck_all[n_tr:], uid))
+
+            for fname in user_files[u_name]["s1"]:
+                df = pd.read_csv(zf.open(fname))
+                rt, xy, ck = _extract_mouse_windows(df, ts_scale=0.001, window_events=window_events)
+                if len(rt) > 0:
+                    buckets["test"].append((rt, xy, ck, uid))
+
+    datasets, stats = _assemble_mouse_splits(buckets, window_events=window_events)
+    return datasets, stats, len(users)
+
+
+def load_balabit_splits(
+    data_dir: Path = DEFAULT_DATA_DIR,
+    window_events: int = 128,
+) -> Tuple[Dict[str, MouseTrajectoryDataset], MouseStats, int]:
+    """Load Balabit Mouse Dynamics Challenge training_files (10 users) with session-disjoint splits."""
+    import zipfile
+
+    zip_path = _download_zip(BALABIT_DATASET_URL, data_dir / "balabit.zip")
+    user_sessions: Dict[str, List[str]] = {}
+    with zipfile.ZipFile(zip_path) as zf:
+        for name in sorted(zf.namelist()):
+            if "training_files/" in name and "/session_" in name and not name.endswith("/"):
+                parts = name.split("/")
+                user = parts[-2]
+                user_sessions.setdefault(user, []).append(name)
+
+        users = sorted(user_sessions.keys())
+        buckets: Dict[str, List[Tuple[np.ndarray, np.ndarray, np.ndarray, int]]] = {
+            "train": [],
+            "val": [],
+            "test": [],
+        }
+
+        for uid, u_name in enumerate(users):
+            sess_list = sorted(user_sessions[u_name])
+            if len(sess_list) < 3:
+                continue
+            train_sess = sess_list[:-2]
+            val_sess = [sess_list[-2]]
+            test_sess = [sess_list[-1]]
+
+            for split_name, s_files in [("train", train_sess), ("val", val_sess), ("test", test_sess)]:
+                for fname in s_files:
+                    df = pd.read_csv(zf.open(fname))
+                    rt, xy, ck = _extract_mouse_windows(df, ts_scale=1.0, window_events=window_events)
+                    if len(rt) > 0:
+                        buckets[split_name].append((rt, xy, ck, uid))
+
+    datasets, stats = _assemble_mouse_splits(buckets, window_events=window_events)
+    return datasets, stats, len(users)

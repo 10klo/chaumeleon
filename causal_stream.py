@@ -194,3 +194,160 @@ class CausalKeystrokeStream(nn.Module):
         feats["emitted_times"] = emitted_times
         feats["realized_lag"] = realized_lag
         return feats
+
+
+def compute_causal_pin_weights(
+    raw_times: Tensor,
+    raw_xy: Tensor,
+    is_click: Tensor,
+    eps_min: float = 0.001,
+    v_thresh: float = 60.0,
+    gamma: float = 0.05,
+    ema_alpha: float = 0.35,
+) -> Tensor:
+    """Compute strictly causal Fitts's-Law velocity-gated click-endpoint pinning weights in [0, 1].
+
+    Uses only past cursor displacements/speeds so future clicks are never peeked at:
+      - As a human decelerates toward a UI target, past EMA speed drops and w_i -> 0 smoothly.
+      - On any actual click event (is_click == 1), w_i is hard-zeroed (100% click accuracy).
+    """
+    B, T = raw_times.shape
+    device = raw_times.device
+    dtype = raw_times.dtype
+
+    dt = torch.zeros(B, T, device=device, dtype=dtype)
+    dt[:, 1:] = (raw_times[:, 1:] - raw_times[:, :-1]).clamp(min=eps_min)
+    dxy = torch.zeros(B, T, 2, device=device, dtype=dtype)
+    dxy[:, 1:] = raw_xy[:, 1:] - raw_xy[:, :-1]
+    inst_speed = torch.sqrt(dxy.pow(2).sum(dim=-1) + 1e-8) / dt  # [B, T] px/s
+
+    ema_list = []
+    ema_v = torch.zeros(B, device=device, dtype=dtype)
+    for i in range(T):
+        ema_v = ema_alpha * inst_speed[:, i] + (1.0 - ema_alpha) * ema_v
+        ema_list.append(ema_v)
+    ema_speed = torch.stack(ema_list, dim=1)  # [B, T]
+
+    vel_gate = torch.sigmoid(gamma * (ema_speed - v_thresh))
+    click_mask = (1.0 - is_click.to(dtype=dtype)).clamp(0.0, 1.0)
+    return vel_gate * click_mask
+
+
+def apply_spatial_envelope_and_pinning(
+    raw_xy: Tensor,
+    spatial_logits: Tensor,
+    pin_weights: Tensor,
+    r_max_px: float = 12.0,
+) -> Tuple[Tensor, Tensor]:
+    """Apply radial tanh spatial envelope (||dp||_2 <= r_max_px) and click-endpoint pinning."""
+    norms = torch.sqrt(spatial_logits.pow(2).sum(dim=-1, keepdim=True) + 1e-8)
+    unit_dir = spatial_logits / norms
+    bounded_offset = r_max_px * torch.tanh(norms) * unit_dir
+    pinned_offset = bounded_offset * pin_weights.unsqueeze(-1)
+    return raw_xy + pinned_offset, pinned_offset
+
+
+def recompute_mouse_features(
+    emitted_times: Tensor,
+    emitted_xy: Tensor,
+    is_click: Tensor,
+    eps_min: float = 0.001,
+) -> Dict[str, Tensor]:
+    """Differentiably recompute mouse kinematics (dt, v, a, curvature, jerk) from (t_tilde, x_tilde, y_tilde)."""
+    dt = (emitted_times[:, 1:] - emitted_times[:, :-1]).clamp(min=eps_min)  # [B, T-1]
+    dxy = emitted_xy[:, 1:] - emitted_xy[:, :-1]                            # [B, T-1, 2]
+    ds = torch.sqrt(dxy.pow(2).sum(dim=-1) + 1e-6)                          # [B, T-1]
+
+    vx = dxy[..., 0] / dt
+    vy = dxy[..., 1] / dt
+    v = ds / dt
+
+    # Acceleration [B, T-1] (0 at index 0)
+    dvx = torch.zeros_like(vx)
+    dvx[:, 1:] = vx[:, 1:] - vx[:, :-1]
+    dvy = torch.zeros_like(vy)
+    dvy[:, 1:] = vy[:, 1:] - vy[:, :-1]
+    dv = torch.zeros_like(v)
+    dv[:, 1:] = v[:, 1:] - v[:, :-1]
+
+    ax = dvx / dt
+    ay = dvy / dt
+    a = dv / dt
+
+    # Curvature kappa = |vx*ay - vy*ax| / (v^2 + c)^(3/2) stabilized for low speeds
+    cross = (vx * ay - vy * ax).abs()
+    kappa = cross / (v.pow(2) + 25.0).pow(1.5)
+
+    # Jerk j = da / dt [B, T-1]
+    da = torch.zeros_like(a)
+    da[:, 1:] = a[:, 1:] - a[:, :-1]
+    jerk = da / dt
+
+    click_seq = is_click[:, 1:].to(dtype=dt.dtype)
+    id_seq = torch.stack(
+        [dt, dxy[..., 0], dxy[..., 1], vx, vy, v, a, click_seq], dim=-1
+    )  # [B, T-1, 8]
+
+    d1_dt, d2_dt = finite_diffs(dt.unsqueeze(-1))
+    bot_kin = torch.cat(
+        [
+            torch.stack([dt, v, a, kappa, jerk], dim=-1),
+            d1_dt,
+            d2_dt,
+        ],
+        dim=-1,
+    )  # [B, T-1, 7]
+
+    return {
+        "dt": dt,
+        "dxy": dxy,
+        "v": v,
+        "a": a,
+        "kappa": kappa,
+        "jerk": jerk,
+        "id_seq": id_seq,
+        "bot_kin": bot_kin,
+    }
+
+
+class CausalMouseStream(nn.Module):
+    """Differentiable causal buffer + radial spatial envelope + click pinning + mouse kinematics."""
+
+    def __init__(
+        self,
+        eps_min: float = 0.001,
+        r_max_px: float = 12.0,
+        v_thresh: float = 60.0,
+        gamma: float = 0.05,
+    ) -> None:
+        super().__init__()
+        self.eps_min = eps_min
+        self.r_max_px = r_max_px
+        self.v_thresh = v_thresh
+        self.gamma = gamma
+
+    def forward(
+        self,
+        raw_times: Tensor,
+        raw_xy: Tensor,
+        deltas: Tensor,
+        spatial_logits: Tensor,
+        is_click: Tensor,
+    ) -> Dict[str, Tensor]:
+        emitted_times, realized_lag = apply_causal_delays(
+            raw_times, deltas, eps_min=self.eps_min
+        )
+        pin_w = compute_causal_pin_weights(
+            raw_times, raw_xy, is_click, eps_min=self.eps_min, v_thresh=self.v_thresh, gamma=self.gamma
+        )
+        emitted_xy, spatial_offsets = apply_spatial_envelope_and_pinning(
+            raw_xy, spatial_logits, pin_w, r_max_px=self.r_max_px
+        )
+        feats = recompute_mouse_features(emitted_times, emitted_xy, is_click, eps_min=self.eps_min)
+        feats["deltas"] = deltas
+        feats["emitted_times"] = emitted_times
+        feats["emitted_xy"] = emitted_xy
+        feats["realized_lag"] = realized_lag
+        feats["spatial_offsets"] = spatial_offsets
+        feats["pin_weights"] = pin_w
+        return feats

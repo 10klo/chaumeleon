@@ -35,19 +35,42 @@ from torch.utils.data import DataLoader
 from baselines import (
     apply_fixed_tick_quantization,
     apply_halfnormal_causal_jitter,
+    apply_mouse_halfnormal_jitter,
+    apply_mouse_quantization,
+    apply_mouse_uncloaked,
+    apply_mouse_uniform_jitter,
     apply_uncloaked,
     apply_uniform_causal_jitter,
     generate_synthetic_bot_batch,
+    generate_synthetic_mouse_bot_batch,
 )
-from config import DEFAULT_DATA_DIR, DEFAULT_RUNS_DIR, TrackAConfig, make_config_key
-from data import CMUKeystrokeDataset, CMUStats, load_cmu_splits
+from config import DEFAULT_DATA_DIR, DEFAULT_RUNS_DIR, TrackAConfig, TrackBConfig, make_config_key
+from data import (
+    CMUKeystrokeDataset,
+    CMUStats,
+    MouseStats,
+    MouseTrajectoryDataset,
+    load_balabit_splits,
+    load_cmu_splits,
+    load_sapimouse_splits,
+)
 from models import (
     CausalCloakerGRU,
+    CausalMouseCloakerGRU,
     HumanBotDiscriminatorCNN,
+    MouseBotDiscriminatorCNN,
+    MouseIdentifierBiGRU,
+    MouseIdentifierCNN,
     UserIdentifierBiGRU,
     UserIdentifierCNN,
 )
-from train_cloaker import atomic_write_json, get_device, pretrain_discriminators, set_seed
+from train_cloaker import (
+    atomic_write_json,
+    get_device,
+    pretrain_discriminators,
+    pretrain_mouse_discriminators,
+    set_seed,
+)
 
 
 def extract_tabular_features(feats: Dict[str, Tensor]) -> np.ndarray:
@@ -140,20 +163,28 @@ def transform_dataset(
     }
 
 
+@torch.no_grad()
+def _batched_logits(model: nn.Module, x: Tensor, stats: Any, batch_size: int = 256) -> Tensor:
+    outs = [model(x[i : i + batch_size], stats) for i in range(0, x.size(0), batch_size)]
+    return torch.cat(outs, dim=0)
+
+
 def train_adaptive_neural_id(
     model: nn.Module,
     train_data: Dict[str, Any],
     val_data: Dict[str, Any],
     test_data: Dict[str, Any],
-    stats: CMUStats,
+    stats: Any,
     device: torch.device,
     epochs: int = 40,
     batch_size: int = 64,
     lr: float = 1e-3,
+    seq_field: str = "seq_key",
+    num_users: int = 51,
 ) -> Tuple[float, float]:
     """Train a fresh adaptive neural User Identifier strictly on cloaked Train, eval on Test."""
     model = model.to(device)
-    tr_x = train_data["seq_key"].to(device)
+    tr_x = train_data[seq_field].to(device)
     tr_y = train_data["labels"].to(device)
     n_tr = tr_x.size(0)
 
@@ -163,10 +194,11 @@ def train_adaptive_neural_id(
     best_val = -1.0
     best_state = copy.deepcopy(model.state_dict())
 
-    val_x = val_data["seq_key"].to(device)
+    val_x = val_data[seq_field].to(device)
     val_y = val_data["labels"].to(device)
-    test_x = test_data["seq_key"].to(device)
+    test_x = test_data[seq_field].to(device)
     test_y = test_data["labels"].to(device)
+    k_top = min(5, num_users)
 
     for _ in range(epochs):
         model.train()
@@ -182,7 +214,7 @@ def train_adaptive_neural_id(
 
         model.eval()
         with torch.no_grad():
-            v_logits = model(val_x, stats)
+            v_logits = _batched_logits(model, val_x, stats)
             v_acc = float((v_logits.argmax(dim=-1) == val_y).float().mean().item())
             if v_acc > best_val:
                 best_val = v_acc
@@ -191,9 +223,9 @@ def train_adaptive_neural_id(
     model.load_state_dict(best_state)
     model.eval()
     with torch.no_grad():
-        t_logits = model(test_x, stats)
+        t_logits = _batched_logits(model, test_x, stats)
         top1 = float((t_logits.argmax(dim=-1) == test_y).float().mean().item())
-        top5 = float((t_logits.topk(5, dim=-1).indices == test_y.unsqueeze(-1)).any(dim=-1).float().mean().item())
+        top5 = float((t_logits.topk(k_top, dim=-1).indices == test_y.unsqueeze(-1)).any(dim=-1).float().mean().item())
     return top1, top5
 
 
@@ -390,7 +422,7 @@ def evaluate_static_models(
 ) -> Tuple[float, float, float]:
     f_id.eval()
     f_bot.eval()
-    id_logits = f_id(data["seq_key"].to(device), stats)
+    id_logits = _batched_logits(f_id, data["seq_key"].to(device), stats)
     y = data["labels"].to(device)
     top1 = float((id_logits.argmax(dim=-1) == y).float().mean().item())
     top5 = float((id_logits.topk(5, dim=-1).indices == y.unsqueeze(-1)).any(dim=-1).float().mean().item())
@@ -518,8 +550,8 @@ def save_benchmark_outputs(records_map: Dict[str, Dict[str, Any]], out_dir: Path
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Mandatory Adaptive Adversary Evaluation (Track A: CMU).")
-    p.add_argument("--track", type=str, default="cmu", choices=["cmu"])
+    p = argparse.ArgumentParser(description="Mandatory Adaptive Adversary Evaluation (Track A & Track B).")
+    p.add_argument("--track", type=str, default="cmu", choices=["cmu", "sapimouse", "balabit"])
     p.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     p.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
     p.add_argument("--seeds", type=int, nargs="+", default=[42], help="Seeds for baseline audits (and optional eval override).")
@@ -532,12 +564,330 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+# ---------------------------------------------------------------------------
+# Track B (Mouse Dynamics) Tabular Features, Adaptive Audit, & Runner
+# ---------------------------------------------------------------------------
+
+
+def extract_mouse_tabular_features(feats: Dict[str, Tensor]) -> np.ndarray:
+    """Build kinematic summary statistics per mouse window for LightGBM adaptive & unseen audits."""
+    dt = feats["dt"].cpu().numpy()
+    v = feats["v"].cpu().numpy()
+    a = feats["a"].cpu().numpy()
+    kappa = feats["kappa"].cpu().numpy()
+    jerk = feats["jerk"].cpu().numpy()
+    dxy = feats["dxy"].cpu().numpy()
+
+    path_len = np.sqrt((dxy ** 2).sum(axis=-1) + 1e-8).sum(axis=1, keepdims=True)
+    tot_time = dt.sum(axis=1, keepdims=True)
+    disp = np.sqrt((dxy.sum(axis=1) ** 2).sum(axis=-1, keepdims=True) + 1e-8)
+    straightness = disp / np.maximum(path_len, 1e-4)
+
+    def _stats(arr: np.ndarray) -> np.ndarray:
+        return np.column_stack(
+            [
+                arr.mean(1),
+                arr.std(1),
+                np.median(arr, 1),
+                np.percentile(arr, 95, axis=1),
+                arr.min(1),
+                arr.max(1),
+            ]
+        )
+
+    q_res = np.column_stack(
+        [
+            np.abs((dt / 0.025) - np.round(dt / 0.025)).mean(1),
+            np.abs((dt / 0.050) - np.round(dt / 0.050)).mean(1),
+        ]
+    )
+    return np.concatenate(
+        [path_len, tot_time, straightness, _stats(dt), _stats(v), _stats(a), _stats(kappa), _stats(jerk), q_res],
+        axis=1,
+    )
+
+
+@torch.no_grad()
+def transform_mouse_dataset(
+    ds: MouseTrajectoryDataset,
+    transform_fn: Callable[[Dict[str, Tensor]], Dict[str, Tensor]],
+    device: torch.device,
+    batch_size: int = 256,
+    seed: int = 100,
+) -> Dict[str, Any]:
+    rng_state = torch.get_rng_state()
+    cuda_state = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    torch.manual_seed(seed)
+
+    loader = DataLoader(ds, batch_size=batch_size, shuffle=False)
+    id_seq_l, bot_kin_l, tab_l, lag_l, labels_l = [], [], [], [], []
+    max_sp = 0.0
+    max_clk = 0.0
+
+    for b in loader:
+        bd = {k: v.to(device) for k, v in b.items()}
+        feats = transform_fn(bd)
+        sp_norm = feats["spatial_offsets"].norm(dim=-1)
+        max_sp = max(max_sp, float(sp_norm.max().item()))
+        ck = bd["is_click"]
+        if (ck == 1).any():
+            max_clk = max(max_clk, float(sp_norm[ck == 1].max().item()))
+        id_seq_l.append(feats["id_seq"].cpu())
+        bot_kin_l.append(feats["bot_kin"].cpu())
+        lag_l.append((feats["realized_lag"] * 1000.0).cpu())
+        labels_l.append(b["user_id"])
+        tab_l.append(extract_mouse_tabular_features(feats))
+
+    torch.set_rng_state(rng_state)
+    if cuda_state is not None:
+        torch.cuda.set_rng_state_all(cuda_state)
+
+    lags_ms = torch.cat(lag_l, dim=0).numpy().reshape(-1)
+    return {
+        "id_seq": torch.cat(id_seq_l, dim=0),
+        "bot_kin": torch.cat(bot_kin_l, dim=0),
+        "tab_X": np.concatenate(tab_l, axis=0),
+        "labels": torch.cat(labels_l, dim=0),
+        "median_lag_ms": float(np.median(lags_ms)),
+        "p95_lag_ms": float(np.quantile(lags_ms, 0.95)),
+        "max_spatial_offset_px": max_sp,
+        "max_click_offset_px": max_clk,
+    }
+
+
+def train_adaptive_mouse_bot_detector(
+    uncloaked_train: Dict[str, Any],
+    uncloaked_val: Dict[str, Any],
+    uncloaked_test: Dict[str, Any],
+    cloaked_train: Dict[str, Any],
+    cloaked_val: Dict[str, Any],
+    cloaked_test: Dict[str, Any],
+    stats: MouseStats,
+    device: torch.device,
+    epochs: int = 30,
+    batch_size: int = 64,
+) -> Tuple[float, float]:
+    model = MouseBotDiscriminatorCNN(branch_channels=48, dropout=0.2).to(device)
+    x_bk = torch.cat([uncloaked_train["bot_kin"], cloaked_train["bot_kin"]], dim=0).to(device)
+    y = torch.cat(
+        [
+            torch.ones(uncloaked_train["bot_kin"].size(0), device=device),
+            torch.zeros(cloaked_train["bot_kin"].size(0), device=device),
+        ],
+        dim=0,
+    )
+    n_tr = x_bk.size(0)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1))
+
+    best_auc = -1.0
+    best_state = copy.deepcopy(model.state_dict())
+    vb_h = uncloaked_val["bot_kin"].to(device)
+    vb_c = cloaked_val["bot_kin"].to(device)
+
+    for _ in range(epochs):
+        model.train()
+        perm = torch.randperm(n_tr, device=device)
+        for start in range(0, n_tr, batch_size):
+            idx = perm[start : start + batch_size]
+            loss = F.binary_cross_entropy_with_logits(model(x_bk[idx], stats), y[idx])
+            opt.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+        sched.step()
+
+        model.eval()
+        with torch.no_grad():
+            sh = _batched_logits(model, vb_h, stats).cpu().numpy()
+            sc = _batched_logits(model, vb_c, stats).cpu().numpy()
+            auc = float(roc_auc_score(np.concatenate([np.ones_like(sh), np.zeros_like(sc)]), np.concatenate([sh, sc])))
+            if auc > best_auc:
+                best_auc = auc
+                best_state = copy.deepcopy(model.state_dict())
+
+    model.load_state_dict(best_state)
+    model.eval()
+    with torch.no_grad():
+        vh = _batched_logits(model, vb_h, stats).cpu().numpy()
+        thresh_95 = float(np.quantile(vh, 0.05))
+        th = _batched_logits(model, uncloaked_test["bot_kin"].to(device), stats).cpu().numpy()
+        tc = _batched_logits(model, cloaked_test["bot_kin"].to(device), stats).cpu().numpy()
+    test_auc = float(roc_auc_score(np.concatenate([np.ones_like(th), np.zeros_like(tc)]), np.concatenate([th, tc])))
+    return test_auc, float((tc < thresh_95).mean())
+
+
+def fit_unseen_mouse_bot_auditor(
+    datasets: Dict[str, MouseTrajectoryDataset],
+    uncloaked_train: Dict[str, Any],
+    uncloaked_val: Dict[str, Any],
+    device: torch.device,
+    eps_min: float,
+    seed: int = 42,
+) -> Tuple[lgb.LGBMClassifier, float]:
+    rng_state = torch.get_rng_state()
+    torch.manual_seed(seed)
+
+    def _bot_tab(ds: MouseTrajectoryDataset) -> np.ndarray:
+        loader = DataLoader(ds, batch_size=256, shuffle=False)
+        tabs = []
+        for b in loader:
+            bf = generate_synthetic_mouse_bot_batch(
+                b["raw_times"].to(device), b["raw_xy"].to(device), b["is_click"].to(device), eps_min=eps_min
+            )
+            tabs.append(extract_mouse_tabular_features(bf))
+        return np.concatenate(tabs, axis=0)
+
+    b_tr = _bot_tab(datasets["train"])
+    b_va = _bot_tab(datasets["val"])
+    torch.set_rng_state(rng_state)
+
+    clf = lgb.LGBMClassifier(n_estimators=200, learning_rate=0.05, num_leaves=31, random_state=seed, n_jobs=-1, verbose=-1)
+    _lgb_fit(
+        clf,
+        np.concatenate([uncloaked_train["tab_X"], b_tr], axis=0),
+        np.concatenate([np.ones(len(uncloaked_train["tab_X"])), np.zeros(len(b_tr))]),
+        np.concatenate([uncloaked_val["tab_X"], b_va], axis=0),
+        np.concatenate([np.ones(len(uncloaked_val["tab_X"])), np.zeros(len(b_va))]),
+        20,
+    )
+    thresh_95 = float(np.quantile(clf.predict_proba(uncloaked_val["tab_X"])[:, 1], 0.05))
+    return clf, thresh_95
+
+
+def run_mouse_adaptive_eval(args: argparse.Namespace, device: torch.device, out_dir: Path) -> None:
+    if args.track == "sapimouse":
+        datasets, stats, n_users = load_sapimouse_splits(args.data_dir)
+    else:
+        datasets, stats, n_users = load_balabit_splits(args.data_dir)
+    cfg = TrackBConfig(track=args.track, num_users=n_users, epochs_adapt=3 if args.smoke else args.epochs_adapt)
+    stats = stats.to(device)
+
+    f_id, f_bot, disc_meta = pretrain_mouse_discriminators(cfg, datasets, stats, out_dir, device, resume=True)
+    bot_thresh = float(disc_meta["bot_threshold_95tpr"])
+
+    uncloaked = {
+        sp: transform_mouse_dataset(
+            ds, lambda b: apply_mouse_uncloaked(b["raw_times"], b["raw_xy"], b["is_click"], cfg.eps_min_sec), device, seed=99
+        )
+        for sp, ds in datasets.items()
+    }
+    unseen_clf, unseen_thresh = fit_unseen_mouse_bot_auditor(
+        datasets, uncloaked["train"], uncloaked["val"], device, cfg.eps_min_sec
+    )
+    records_map = load_existing_jsonl(out_dir / "adaptive_benchmark.jsonl") if args.resume else {}
+
+    def _run(name: str, config_key: str, family: str, meta: Dict[str, Any], fn: Callable, seed: int) -> None:
+        key = f"{name}__s{seed}"
+        if args.resume and key in records_map:
+            print(f"[Resume] Skipping completed audit {key}")
+            return
+        set_seed(seed)
+        tr_c = transform_mouse_dataset(datasets["train"], fn, device, seed=seed * 10 + 1)
+        va_c = transform_mouse_dataset(datasets["val"], fn, device, seed=seed * 10 + 2)
+        te_c = transform_mouse_dataset(datasets["test"], fn, device, seed=seed * 10 + 3)
+
+        f_id.eval()
+        f_bot.eval()
+        with torch.no_grad():
+            idl = _batched_logits(f_id, te_c["id_seq"].to(device), stats)
+            y = te_c["labels"].to(device)
+            k_top = min(5, cfg.num_users)
+            st1 = float((idl.argmax(dim=-1) == y).float().mean().item())
+            st5 = float((idl.topk(k_top, dim=-1).indices == y.unsqueeze(-1)).any(dim=-1).float().mean().item())
+            sb_fpr = float((_batched_logits(f_bot, te_c["bot_kin"].to(device), stats).cpu().numpy() < bot_thresh).mean())
+
+        unseen_fpr = float((unseen_clf.predict_proba(te_c["tab_X"])[:, 1] < unseen_thresh).mean())
+
+        ag1, ag5 = train_adaptive_neural_id(
+            MouseIdentifierBiGRU(hidden_dim=cfg.id_hidden_dim, num_layers=cfg.id_num_layers, dropout=cfg.id_dropout, num_users=cfg.num_users),
+            tr_c, va_c, te_c, stats, device, epochs=cfg.epochs_adapt, batch_size=cfg.batch_size, seq_field="id_seq", num_users=cfg.num_users,
+        )
+        ac1, _ = train_adaptive_neural_id(
+            MouseIdentifierCNN(num_users=cfg.num_users),
+            tr_c, va_c, te_c, stats, device, epochs=cfg.epochs_adapt, batch_size=cfg.batch_size, seq_field="id_seq", num_users=cfg.num_users,
+        )
+        algb = train_adaptive_lightgbm_id(tr_c, va_c, te_c, cfg.num_users, seed=seed)
+
+        if family != "uncloaked":
+            ab_auc, ab_fpr = train_adaptive_mouse_bot_detector(
+                uncloaked["train"], uncloaked["val"], uncloaked["test"], tr_c, va_c, te_c,
+                stats, device, epochs=min(cfg.epochs_adapt, 30), batch_size=cfg.batch_size,
+            )
+        else:
+            ab_auc, ab_fpr = 0.50, sb_fpr
+
+        rec = {
+            "name": name, "config_key": config_key, "family": family, "seed": seed, **meta,
+            "static_reid_top1": st1, "static_reid_top5": st5,
+            "adaptive_bigru_top1": ag1, "adaptive_bigru_top5": ag5,
+            "adaptive_cnn_top1": ac1, "adaptive_lgbm_top1": algb,
+            "adaptive_max_reid_top1": max(ag1, ac1, algb),
+            "static_bot_fpr": sb_fpr, "unseen_bot_fpr": unseen_fpr,
+            "adaptive_bot_auc": ab_auc, "adaptive_bot_fpr": ab_fpr,
+            "median_lag_ms": te_c["median_lag_ms"], "p95_lag_ms": te_c["p95_lag_ms"],
+            "max_spatial_offset_px": te_c["max_spatial_offset_px"],
+            "max_click_offset_px": te_c["max_click_offset_px"],
+        }
+        print(
+            f"[Mouse Audit] {name:34s} | Static={st1:.3f} | "
+            f"Adapt(BiGRU={ag1:.3f}, CNN={ac1:.3f}, LGB={algb:.3f}) | "
+            f"BotFPR(stat={sb_fpr:.3f}, unseen={unseen_fpr:.3f}, adapt={ab_fpr:.3f}) | "
+            f"p50={te_c['median_lag_ms']:.1f}ms maxClk={te_c['max_click_offset_px']:.4f}px"
+        )
+        records_map[key] = rec
+        save_benchmark_outputs(records_map, out_dir)
+
+    if not args.skip_baselines:
+        bs = args.seeds[0]
+        _run("uncloaked", "uncloaked", "uncloaked", {"param": 0.0},
+             lambda b: apply_mouse_uncloaked(b["raw_times"], b["raw_xy"], b["is_click"], cfg.eps_min_sec), bs)
+        for d_ms in ([30.0, 60.0] if args.smoke else [20.0, 40.0, 60.0, 100.0]):
+            bn = f"uniform_{int(d_ms)}ms"
+            _run(bn, bn, "uniform_jitter", {"delta_max_ms": d_ms},
+                 lambda b, d=d_ms / 1000.0: apply_mouse_uniform_jitter(b["raw_times"], b["raw_xy"], b["is_click"], d, 3.0, cfg.r_max_px, cfg.eps_min_sec), bs)
+        for s_ms in ([30.0, 60.0] if args.smoke else [15.0, 30.0, 50.0, 80.0]):
+            bn = f"halfnorm_{int(s_ms)}ms"
+            _run(bn, bn, "halfnormal_jitter", {"sigma_ms": s_ms},
+                 lambda b, s=s_ms / 1000.0: apply_mouse_halfnormal_jitter(b["raw_times"], b["raw_xy"], b["is_click"], s, 3.0, 0.300, cfg.r_max_px, cfg.eps_min_sec), bs)
+        for q_ms in ([25.0, 50.0] if args.smoke else [25.0, 50.0]):
+            bn = f"quantized_{int(q_ms)}ms"
+            _run(bn, bn, "fixed_quantization", {"tick_ms": q_ms},
+                 lambda b, q=q_ms / 1000.0: apply_mouse_quantization(b["raw_times"], b["raw_xy"], b["is_click"], q, cfg.eps_min_sec), bs)
+
+    for run_dir in sorted(out_dir.iterdir()):
+        sp, cp = run_dir / "train_summary.json", run_dir / "cloaker_best.pt"
+        if not (run_dir.is_dir() and sp.exists() and cp.exists()):
+            continue
+        with open(sp, "r", encoding="utf-8") as f:
+            ts = json.load(f)
+        rk = ts["run_key"]
+        dmax = float(ts["delta_max_ms"])
+        zd = int(ts["z_dim"])
+        tseed = int(ts["seed"])
+        ck = ts.get("config_key") or make_config_key(cfg.track, dmax, float(ts["lambda_id"]), float(ts["lambda_lat"]), zd)
+        fam = "causal_cloaker_det" if zd == 0 else "causal_cloaker_stoch"
+
+        cloaker = CausalMouseCloakerGRU(
+            hidden_dim=cfg.cloaker_hidden_dim, z_dim=zd, delta_max_sec=dmax / 1000.0,
+            r_max_px=cfg.r_max_px, eps_min=cfg.eps_min_sec, v_thresh=cfg.pin_v_thresh, gamma=cfg.pin_gamma,
+        ).to(device)
+        cloaker.load_state_dict(torch.load(cp, map_location=device, weights_only=True))
+        cloaker.eval()
+        for es in (args.eval_seeds if args.eval_seeds is not None else [tseed]):
+            _run(rk, ck, fam, {"delta_max_ms": dmax, "lambda_id": ts["lambda_id"], "lambda_lat": ts["lambda_lat"], "z_dim": zd, "train_seed": tseed},
+                 lambda b, m=cloaker: m(b["raw_times"], b["raw_xy"], b["is_click"]), es)
+
+
 def main() -> None:
     args = parse_args()
-    cfg = TrackAConfig(epochs_adapt=3 if args.smoke else args.epochs_adapt)
     device = get_device(args.device)
     out_dir = args.runs_dir / args.track
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.track != "cmu":
+        run_mouse_adaptive_eval(args, device, out_dir)
+        return
+    cfg = TrackAConfig(epochs_adapt=3 if args.smoke else args.epochs_adapt)
 
     datasets, stats, _ = load_cmu_splits(args.data_dir)
     stats = stats.to(device)

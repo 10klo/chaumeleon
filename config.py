@@ -13,6 +13,8 @@ DEFAULT_RUNS_DIR = PACKAGE_ROOT / "runs"
 DEFAULT_FIGURES_DIR = PACKAGE_ROOT / "figures"
 
 CMU_DATASET_URL = "http://www.cs.cmu.edu/~keystroke/DSL-StrongPasswordData.csv"
+SAPIMOUSE_DATASET_URL = "https://www.ms.sapientia.ro/~manyi/sapimouse/sapimouse.zip"
+BALABIT_DATASET_URL = "https://github.com/balabit/Mouse-Dynamics-Challenge/archive/refs/heads/master.zip"
 
 
 @dataclass
@@ -63,6 +65,58 @@ class TrackAConfig:
     adv_every_k_steps: int = 1
 
     # Adaptive evaluation defaults
+    epochs_adapt: int = 40
+    seed: int = 42
+
+
+@dataclass
+class TrackBConfig:
+    """Hyperparameters and protocol settings for Track B (SapiMouse & Balabit Mouse Dynamics)."""
+
+    track: str = "sapimouse"
+    num_users: int = 120
+    window_events: int = 128
+    eps_min_sec: float = 0.001
+    r_max_px: float = 12.0
+    pin_v_thresh: float = 60.0
+    pin_gamma: float = 0.05
+
+    # Model architecture dimensions
+    id_hidden_dim: int = 128
+    id_num_layers: int = 2
+    id_dropout: float = 0.2
+    bot_channels: int = 48
+    cloaker_hidden_dim: int = 64
+    z_dim: int = 8
+
+    # Optimization
+    batch_size: int = 64
+    lr_disc: float = 1e-3
+    lr_gen: float = 5e-4
+    weight_decay: float = 1e-4
+    epochs_disc: int = 40
+    epochs_gen_frozen: int = 15
+    epochs_gen_adv: int = 45
+    grad_clip: float = 1.0
+
+    # Sweep grids
+    delta_max_grid_ms: List[float] = field(default_factory=lambda: [30.0, 60.0, 100.0, 150.0])
+    lambda_human: float = 1.0
+    lambda_id_grid: List[float] = field(default_factory=lambda: [0.5, 1.0, 2.0, 5.0])
+    lambda_lat_grid: List[float] = field(default_factory=lambda: [0.1, 0.5, 1.0, 2.0])
+    lambda_div: float = 0.2
+    lambda_ms: float = 1.5
+    alpha_p95: float = 0.5
+    lat_scale_sec: float = 0.1
+
+    # Alternating adversarial fine-tuning (Phase 2b)
+    adv_shadow_lr: float = 1.5e-3
+    adv_shadow_weight: float = 1.0
+    adv_shadow_steps: int = 1
+    adv_bot_lr: float = 5e-4
+    adv_bot_weight: float = 0.5
+    adv_every_k_steps: int = 1
+
     epochs_adapt: int = 40
     seed: int = 42
 

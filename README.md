@@ -17,14 +17,14 @@ This project implements a lightweight, strictly causal neural cloaker that buffe
 ## Repository Layout
 
 - `config.py`: Experiment hyperparameters, sweep grids, and run/config key helpers.
-- `data.py`: Dataset loading, 22-event chronological press/release stream reconstruction, and session-disjoint splits (CMU Sessions 1-6 train, 7 val, 8 test).
-- `causal_stream.py`: Differentiable causal buffering and exact kinematic feature recomputation.
-- `models.py`: BiGRU user identifier, 1D-CNN verifier, multi-scale derivative 1D-CNN human-vs.-bot discriminator, and strictly causal 2-layer GRU cloaker.
-- `baselines.py`: Causal non-neural baselines and synthetic bot generators.
-- `train_cloaker.py`: Pretraining, two-phase adversarial cloaker training, and resumable sweep runner.
+- `data.py`: Dataset loading, 22-event keystroke stream reconstruction (CMU), and 128-event mouse trajectory windowing (SapiMouse and Balabit) with strict session-disjoint splits.
+- `causal_stream.py`: Differentiable causal buffering, radial spatial envelope, causal click-endpoint pinning, and exact kinematic feature recomputation.
+- `models.py`: BiGRU user identifiers, 1D-CNN verifiers, multi-scale derivative 1D-CNN human-vs.-bot discriminators, and strictly causal 2-layer GRU cloakers for both tracks.
+- `baselines.py`: Causal non-neural baselines and synthetic keystroke/mouse bot generators.
+- `train_cloaker.py`: Pretraining, two-phase adversarial cloaker training, and resumable sweep runner (`--track cmu`, `--track sapimouse`, `--track balabit`).
 - `adaptive_eval.py`: Full static, unseen, and adaptive retraining evaluation benchmark.
 - `plot_figures.py`: Generates the Privacy-Humanity Pareto frontier, Static vs. Adaptive Re-ID gap, and motor-manifold diagnostic plots.
-- `tests/`: Unit tests verifying strict causality (zero future Jacobian), kinematic identities, rollover malleability, and session-disjoint splits.
+- `tests/`: Unit tests verifying strict causality (zero future Jacobian), kinematic identities, rollover malleability, spatial/click pinning, and session-disjoint splits.
 
 ## Usage
 
@@ -44,8 +44,8 @@ python3.12 -m venv .venv
 
 ### Training, Adaptive Evaluation, and Plotting
 ```bash
-# Targeted Pareto + deterministic (z=0) sweep (use --sweep full for the full 64-point grid)
+# Track A (CMU Keystrokes) or Track B (SapiMouse / Balabit)
 .venv/bin/python train_cloaker.py --track cmu --sweep pareto --resume
 .venv/bin/python adaptive_eval.py --track cmu --resume
-.venv/bin/python plot_figures.py
+.venv/bin/python plot_figures.py --track cmu
 ```

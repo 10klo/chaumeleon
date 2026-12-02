@@ -14,8 +14,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from causal_stream import apply_causal_delays, recompute_keystroke_features
-from data import CMUStats
+from causal_stream import (
+    apply_causal_delays,
+    apply_spatial_envelope_and_pinning,
+    compute_causal_pin_weights,
+    recompute_keystroke_features,
+    recompute_mouse_features,
+)
+from data import CMUStats, MouseStats
 
 
 class UserIdentifierBiGRU(nn.Module):
@@ -297,4 +303,242 @@ class CausalCloakerGRU(nn.Module):
         feats["deltas"] = deltas
         feats["emitted_times"] = emitted_times
         feats["realized_lag"] = realized_lag
+        return feats
+
+
+class MouseIdentifierBiGRU(nn.Module):
+    """2-layer BiGRU + attention pooling for mouse trajectory user identification."""
+
+    def __init__(
+        self,
+        input_dim: int = 8,
+        hidden_dim: int = 128,
+        num_layers: int = 2,
+        dropout: float = 0.2,
+        num_users: int = 120,
+    ) -> None:
+        super().__init__()
+        self.gru = nn.GRU(
+            input_size=input_dim,
+            hidden_size=hidden_dim,
+            num_layers=num_layers,
+            batch_first=True,
+            bidirectional=True,
+            dropout=dropout if num_layers > 1 else 0.0,
+        )
+        out_dim = hidden_dim * 2
+        self.attn = nn.Sequential(
+            nn.Linear(out_dim, hidden_dim),
+            nn.Tanh(),
+            nn.Linear(hidden_dim, 1),
+        )
+        self.norm = nn.LayerNorm(out_dim)
+        self.dropout = nn.Dropout(dropout)
+        self.head = nn.Linear(out_dim, num_users)
+
+    def forward(self, id_seq: Tensor, stats: Optional[MouseStats] = None) -> Tensor:
+        x = id_seq
+        if stats is not None:
+            x = (x - stats.id_seq_mean) / stats.id_seq_std
+        if not self.training and x.requires_grad:
+            with torch.backends.cudnn.flags(enabled=False):
+                h, _ = self.gru(x)
+        else:
+            h, _ = self.gru(x)
+        weights = torch.softmax(self.attn(h), dim=1)
+        pooled = (h * weights).sum(dim=1)
+        return self.head(self.dropout(self.norm(pooled)))
+
+
+class MouseIdentifierCNN(nn.Module):
+    """External cross-architecture 1D-CNN verifier for mouse trajectories."""
+
+    def __init__(
+        self,
+        input_dim: int = 8,
+        channels: int = 96,
+        num_users: int = 120,
+        dropout: float = 0.2,
+    ) -> None:
+        super().__init__()
+        self.conv_k3 = nn.Conv1d(input_dim, channels, kernel_size=3, padding=1)
+        self.conv_k5 = nn.Conv1d(input_dim, channels, kernel_size=5, padding=2)
+        self.mix = nn.Conv1d(channels * 2, channels * 2, kernel_size=3, padding=1)
+        self.norm = nn.LayerNorm(channels * 4)
+        self.classifier = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(channels * 4, channels * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(channels * 2, num_users),
+        )
+
+    def forward(self, id_seq: Tensor, stats: Optional[MouseStats] = None) -> Tensor:
+        x = id_seq
+        if stats is not None:
+            x = (x - stats.id_seq_mean) / stats.id_seq_std
+        xt = x.transpose(1, 2)
+        h = torch.cat([F.gelu(self.conv_k3(xt)), F.gelu(self.conv_k5(xt))], dim=1)
+        h = F.gelu(self.mix(h))
+        pooled = torch.cat([h.mean(dim=-1), h.amax(dim=-1)], dim=-1)
+        return self.classifier(self.norm(pooled))
+
+
+class MouseBotDiscriminatorCNN(nn.Module):
+    """Multi-scale (3, 5, 7) 1D-CNN operating on mouse kinematics (dt, v, a, kappa, jerk, d1_dt, d2_dt)."""
+
+    def __init__(self, branch_channels: int = 48, dropout: float = 0.2) -> None:
+        super().__init__()
+        self.stem = _MultiScaleStem(in_channels=7, branch_channels=branch_channels)
+        total_dim = self.stem.out_dim
+        self.norm = nn.LayerNorm(total_dim)
+        self.head = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(total_dim, 128),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(128, 1),
+        )
+
+    def forward(self, bot_kin: Tensor, stats: Optional[MouseStats] = None) -> Tensor:
+        x = bot_kin
+        if stats is not None:
+            x = (x - stats.bot_kin_mean) / stats.bot_kin_std
+        return self.head(self.norm(self.stem(x))).squeeze(-1)
+
+
+class CausalMouseCloakerGRU(nn.Module):
+    """Strictly causal 2-layer unidirectional GRUCell cloaker for 2D mouse trajectories.
+
+    Emits causal non-negative event delays delta_i in [0, delta_max_sec) and bounded
+    spatial offsets ||Delta p_i||_2 <= r_max_px with causal Fitts's-Law click-endpoint pinning.
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int = 64,
+        z_dim: int = 8,
+        delta_max_sec: float = 0.060,
+        r_max_px: float = 12.0,
+        eps_min: float = 0.001,
+        v_thresh: float = 60.0,
+        gamma: float = 0.05,
+    ) -> None:
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.z_dim = z_dim
+        self.delta_max_sec = float(delta_max_sec)
+        self.r_max_px = float(r_max_px)
+        self.eps_min = float(eps_min)
+        self.v_thresh = float(v_thresh)
+        self.gamma = float(gamma)
+
+        # Step input: raw_dt(1) + raw_dxy(2) + is_click(1) + prev_lag(1) + prev_dp(2) + past_speed(1) + z
+        in_dim = 8 + max(z_dim, 0)
+        self.in_proj = nn.Linear(in_dim, hidden_dim)
+        self.z_init1 = nn.Linear(z_dim, hidden_dim) if z_dim > 0 else None
+        self.z_init2 = nn.Linear(z_dim, hidden_dim) if z_dim > 0 else None
+        self.cell1 = nn.GRUCell(hidden_dim, hidden_dim)
+        self.cell2 = nn.GRUCell(hidden_dim, hidden_dim)
+        self.out_head = nn.Linear(hidden_dim, 3)  # [delta_logit, dx_logit, dy_logit]
+        nn.init.constant_(self.out_head.bias[0], -2.0)
+        nn.init.constant_(self.out_head.bias[1:], 0.0)
+        nn.init.normal_(self.out_head.weight[1:], std=0.02)
+
+    def forward(
+        self,
+        raw_times: Tensor,
+        raw_xy: Tensor,
+        is_click: Tensor,
+        z: Optional[Tensor] = None,
+    ) -> Dict[str, Tensor]:
+        B, T = raw_times.shape
+        device = raw_times.device
+        dtype = raw_times.dtype
+
+        if self.z_dim > 0:
+            if z is None:
+                z = torch.randn(B, self.z_dim, device=device, dtype=dtype)
+        else:
+            z = torch.empty(B, 0, device=device, dtype=dtype)
+
+        raw_dt = torch.zeros_like(raw_times)
+        raw_dt[:, 1:] = (raw_times[:, 1:] - raw_times[:, :-1]).clamp(min=self.eps_min)
+        raw_dxy = torch.zeros_like(raw_xy)
+        raw_dxy[:, 1:] = raw_xy[:, 1:] - raw_xy[:, :-1]
+        inst_speed = torch.sqrt(raw_dxy.pow(2).sum(dim=-1) + 1e-8) / raw_dt.clamp(min=self.eps_min)
+        click_f = is_click.to(dtype=dtype).unsqueeze(-1)
+
+        # Precompute strictly causal pin weights from past speeds & clicks
+        pin_w = compute_causal_pin_weights(
+            raw_times, raw_xy, is_click, eps_min=self.eps_min, v_thresh=self.v_thresh, gamma=self.gamma
+        )
+
+        if self.z_dim > 0 and self.z_init1 is not None and self.z_init2 is not None:
+            h1 = torch.tanh(self.z_init1(z))
+            h2 = torch.tanh(self.z_init2(z))
+        else:
+            h1 = torch.zeros(B, self.hidden_dim, device=device, dtype=dtype)
+            h2 = torch.zeros(B, self.hidden_dim, device=device, dtype=dtype)
+
+        prev_lag = torch.zeros(B, device=device, dtype=dtype)
+        prev_emitted = torch.zeros(B, device=device, dtype=dtype)
+        prev_dp = torch.zeros(B, 2, device=device, dtype=dtype)
+        ema_v = torch.zeros(B, device=device, dtype=dtype)
+
+        deltas_l, emitted_l, lags_l, spatial_l = [], [], [], []
+        for i in range(T):
+            ema_v = 0.35 * inst_speed[:, i] + 0.65 * ema_v
+            step_in = torch.cat(
+                [
+                    (raw_dt[:, i] / 0.02).unsqueeze(-1),
+                    raw_dxy[:, i] / 20.0,
+                    click_f[:, i],
+                    (prev_lag / 0.05).unsqueeze(-1),
+                    prev_dp / max(self.r_max_px, 1.0),
+                    (ema_v / 1000.0).unsqueeze(-1),
+                    z,
+                ],
+                dim=-1,
+            )
+            x_emb = F.gelu(self.in_proj(step_in))
+            h1 = self.cell1(x_emb, h1)
+            h2 = self.cell2(h1, h2)
+            out = self.out_head(h2)
+
+            if self.delta_max_sec > 0.0:
+                delta_i = self.delta_max_sec * torch.tanh(F.softplus(out[:, 0]))
+            else:
+                delta_i = torch.zeros(B, device=device, dtype=dtype)
+
+            cand_t = raw_times[:, i] + delta_i
+            emitted_i = cand_t if i == 0 else torch.maximum(cand_t, prev_emitted + self.eps_min)
+            lag_i = emitted_i - raw_times[:, i]
+
+            s_raw = out[:, 1:3]
+            s_norm = torch.sqrt(s_raw.pow(2).sum(dim=-1, keepdim=True) + 1e-8)
+            dp_i = (self.r_max_px * torch.tanh(s_norm) * (s_raw / s_norm)) * pin_w[:, i].unsqueeze(-1)
+
+            deltas_l.append(delta_i)
+            emitted_l.append(emitted_i)
+            lags_l.append(lag_i)
+            spatial_l.append(dp_i)
+
+            prev_emitted = emitted_i
+            prev_lag = lag_i
+            prev_dp = dp_i
+
+        deltas = torch.stack(deltas_l, dim=1)
+        emitted_times = torch.stack(emitted_l, dim=1)
+        realized_lag = torch.stack(lags_l, dim=1)
+        spatial_offsets = torch.stack(spatial_l, dim=1)
+        emitted_xy = raw_xy + spatial_offsets
+
+        feats = recompute_mouse_features(emitted_times, emitted_xy, is_click, eps_min=self.eps_min)
+        feats["deltas"] = deltas
+        feats["emitted_times"] = emitted_times
+        feats["emitted_xy"] = emitted_xy
+        feats["realized_lag"] = realized_lag
+        feats["spatial_offsets"] = spatial_offsets
+        feats["pin_weights"] = pin_w
         return feats
