@@ -78,8 +78,8 @@ class TrackBConfig:
     window_events: int = 128
     eps_min_sec: float = 0.001
     r_max_px: float = 12.0
-    pin_v_thresh: float = 60.0
-    pin_gamma: float = 0.05
+    pin_v_thresh: float = 120.0
+    pin_gamma: float = 0.025
 
     # Model architecture dimensions
     id_hidden_dim: int = 128
@@ -101,7 +101,7 @@ class TrackBConfig:
 
     # Sweep grids
     delta_max_grid_ms: List[float] = field(default_factory=lambda: [30.0, 60.0, 100.0, 150.0])
-    lambda_human: float = 1.0
+    lambda_human: float = 3.0
     lambda_id_grid: List[float] = field(default_factory=lambda: [0.5, 1.0, 2.0, 5.0])
     lambda_lat_grid: List[float] = field(default_factory=lambda: [0.1, 0.5, 1.0, 2.0])
     lambda_div: float = 0.2

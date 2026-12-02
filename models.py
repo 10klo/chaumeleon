@@ -443,7 +443,8 @@ def _gru_cell_step(
 def _mouse_cloaker_rollout(
     raw_times: Tensor,
     static_proj: Tensor,
-    pin_w: Tensor,
+    vel_gate: Tensor,
+    click_mask: Tensor,
     h1: Tensor,
     h2: Tensor,
     w_rec: Tensor,
@@ -461,7 +462,7 @@ def _mouse_cloaker_rollout(
     r_max_px: float,
     eps_min: float,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-    """TorchScript-compiled 128-step causal mouse cloaker rollout."""
+    """TorchScript-compiled 128-step causal mouse cloaker rollout with low-pass motor smoothing."""
     B, T = raw_times.shape
     device = raw_times.device
     dtype = raw_times.dtype
@@ -470,6 +471,8 @@ def _mouse_cloaker_rollout(
     prev_lag = torch.zeros(B, device=device, dtype=dtype)
     prev_emitted = torch.zeros(B, device=device, dtype=dtype)
     prev_dp = torch.zeros(B, 2, device=device, dtype=dtype)
+    smooth_delta = torch.zeros(B, device=device, dtype=dtype)
+    smooth_dp = torch.zeros(B, 2, device=device, dtype=dtype)
 
     deltas_l: List[Tensor] = []
     emitted_l: List[Tensor] = []
@@ -484,7 +487,9 @@ def _mouse_cloaker_rollout(
         out = F.linear(h2, out_w, out_b)
 
         if delta_max_sec > 0.0:
-            delta_i = delta_max_sec * torch.tanh(F.softplus(out[:, 0]))
+            raw_delta_i = delta_max_sec * torch.tanh(F.softplus(out[:, 0]))
+            smooth_delta = 0.85 * smooth_delta + 0.15 * raw_delta_i
+            delta_i = smooth_delta
         else:
             delta_i = torch.zeros(B, device=device, dtype=dtype)
 
@@ -497,7 +502,9 @@ def _mouse_cloaker_rollout(
 
         s_raw = out[:, 1:3]
         s_norm = torch.sqrt(s_raw.pow(2).sum(dim=-1, keepdim=True) + 1e-8)
-        dp_i = (r_max_px * torch.tanh(s_norm) * (s_raw / s_norm)) * pin_w[:, i].unsqueeze(-1)
+        raw_dp = (r_max_px * torch.tanh(s_norm) * (s_raw / s_norm)) * vel_gate[:, i].unsqueeze(-1)
+        smooth_dp = 0.85 * smooth_dp + 0.15 * raw_dp
+        dp_i = smooth_dp * click_mask[:, i].unsqueeze(-1)
 
         deltas_l.append(delta_i)
         emitted_l.append(emitted_i)
@@ -530,8 +537,8 @@ class CausalMouseCloakerGRU(nn.Module):
         delta_max_sec: float = 0.060,
         r_max_px: float = 12.0,
         eps_min: float = 0.001,
-        v_thresh: float = 60.0,
-        gamma: float = 0.05,
+        v_thresh: float = 120.0,
+        gamma: float = 0.025,
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -550,7 +557,7 @@ class CausalMouseCloakerGRU(nn.Module):
         self.cell1 = nn.GRUCell(hidden_dim, hidden_dim)
         self.cell2 = nn.GRUCell(hidden_dim, hidden_dim)
         self.out_head = nn.Linear(hidden_dim, 3)  # [delta_logit, dx_logit, dy_logit]
-        nn.init.constant_(self.out_head.bias[0], -2.0)
+        nn.init.constant_(self.out_head.bias[0], -1.0)
         nn.init.constant_(self.out_head.bias[1:], 0.0)
         nn.init.normal_(self.out_head.weight[1:], std=0.02)
 
@@ -582,7 +589,8 @@ class CausalMouseCloakerGRU(nn.Module):
 
         # Strictly causal Fitts's-Law velocity pinning + hard click pinning
         vel_gate = torch.sigmoid(self.gamma * (ema_speed - self.v_thresh))
-        pin_w = vel_gate * (1.0 - is_click.to(dtype=dtype)).clamp(0.0, 1.0)
+        click_mask = (1.0 - is_click.to(dtype=dtype)).clamp(0.0, 1.0)
+        pin_w = vel_gate * click_mask
 
         # Precompute strictly causal static step projections in one batched matmul
         z_rep = z.unsqueeze(1).expand(B, T, self.z_dim) if self.z_dim > 0 else torch.empty(B, T, 0, device=device, dtype=dtype)
@@ -609,7 +617,8 @@ class CausalMouseCloakerGRU(nn.Module):
         deltas, emitted_times, realized_lag, spatial_offsets = _mouse_cloaker_rollout(
             raw_times,
             static_proj,
-            pin_w,
+            vel_gate,
+            click_mask,
             h1,
             h2,
             w_rec,

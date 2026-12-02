@@ -1133,12 +1133,18 @@ def compute_mouse_cloaker_losses(
         zdiff = (z1 - z2).norm(p=2, dim=-1).div(math.sqrt(z1.size(-1))).clamp(min=1e-4)
         l_ms = -torch.clamp(fdiff / zdiff, max=0.8).mean()
 
+    sp_off = feats["spatial_offsets"]
+    sp_d1 = (sp_off[:, 1:] - sp_off[:, :-1]).pow(2).mean()
+    sp_d2 = (sp_off[:, 2:] - 2.0 * sp_off[:, 1:-1] + sp_off[:, :-2]).pow(2).mean()
+    l_smooth = 0.15 * sp_d1 + 0.50 * sp_d2
+
     total = (
         lambda_id * l_id_tot
         + cfg.lambda_human * l_human_tot
         + lambda_lat * l_lat
         + cfg.lambda_div * l_var
         + cfg.lambda_ms * l_ms
+        + l_smooth
     )
     return total, {
         "loss_total": float(total.item()),
