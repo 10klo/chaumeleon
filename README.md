@@ -23,6 +23,8 @@ Full benchmark tables, ablations, and limitations are documented in [RESULTS.md]
 
 ![CMU Keystrokes Privacy-Humanity Pareto Frontier](assets/cmu_fig1_pareto.png)
 
+![Interactive Live Demo (Track A: Keystroke Dynamics)](assets/live_demo_keystrokes.png)
+
 ![Interactive Live Demo (Track B: 2D Mouse Kinematics & Click Pinning)](assets/live_demo_mouse.jpg)
 
 ## Repository Layout
