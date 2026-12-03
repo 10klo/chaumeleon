@@ -25,6 +25,7 @@ This project implements a lightweight, strictly causal neural cloaker that buffe
 - `adaptive_eval.py`: Full static, unseen, and adaptive retraining evaluation benchmark.
 - `plot_figures.py`: Generates the Privacy-Humanity Pareto frontier, Static vs. Adaptive Re-ID gap, and motor-manifold diagnostic plots.
 - `live_demo.py`: Interactive local FastAPI + browser visualizer for live keystrokes (`.tie5Roanl`) and 2D mouse strokes.
+- `RESULTS.md`: Summary of Track A (CMU) and Track B (SapiMouse) benchmark results, ablations, and limitations.
 - `tests/`: Unit tests verifying strict causality (zero future Jacobian), kinematic identities, rollover malleability, spatial/click pinning, and session-disjoint splits.
 
 ## Usage
