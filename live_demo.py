@@ -374,7 +374,7 @@ class DemoEngine:
         chosen = self._select_default(
             self.cmu_cloakers,
             self.cmu_cloaker_meta,
-            ["cmu_dmax150_lid2_llat0.5_z8", "cmu_dmax100_lid2_llat0.5_z8"],
+            ["cmu_dmax100_lid2_llat0.5_z8", "cmu_dmax150_lid2_llat0.5_z8"],
         )
         assert chosen is not None
         return chosen
@@ -404,7 +404,7 @@ class DemoEngine:
                 "default_checkpoint": self._select_default(
                     self.cmu_cloakers,
                     self.cmu_cloaker_meta,
-                    ["cmu_dmax150_lid2_llat0.5_z8", "cmu_dmax100_lid2_llat0.5_z8"],
+                    ["cmu_dmax100_lid2_llat0.5_z8", "cmu_dmax150_lid2_llat0.5_z8"],
                 ),
             },
             "sapimouse": {
@@ -1289,6 +1289,7 @@ DEMO_HTML = """<!DOCTYPE html>
             if (ksEvents.length === 21 && ksActiveDown.has(10)) {
               ksEvents.push({ t_ms: performance.now(), key_id: 10, is_up: 1 });
               ksActiveDown.delete(10);
+              updateChips();
               finalizeKeystrokeCapture();
             }
           }, 120);
