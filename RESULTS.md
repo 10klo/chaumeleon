@@ -51,6 +51,10 @@ Random chance is **1.96%** (1/51). Uncloaked `f_bot` is calibrated at 95% valida
 - On keystroke diagnostics (Figure 3), `G_theta` preserved the natural Hold Time (`H`) bell curve and digraph rollover (`UD < 0`: `14.9%` uncloaked vs. `14.5% to 20.3%` cloaked), whereas fixed-tick quantization produced sharp 50 ms comb spikes and half-normal jitter flattened `H` with an artificial 0-5 ms spike.
 - Pushing privacy too aggressively (`cmu_dmax150_lid5_llat0.1_z8`) lowered adaptive re-ID slightly further (`53.3%`) but caused the unseen LightGBM auditor FPR to spike (`79.2%`), illustrating why an external unseen bot auditor is necessary to catch overfitting to `f_bot`.
 
+![CMU Figure 1: Privacy-Humanity Pareto Frontier](assets/cmu_fig1_pareto.png)
+![CMU Figure 2: Static vs. Adaptive Re-ID Gap](assets/cmu_fig2_gap.png)
+![CMU Figure 3: Keystroke Motor-Manifold Diagnostics](assets/cmu_fig3_manifold.png)
+
 ---
 
 ## Track B: SapiMouse 2D Cursor Trajectories (120 Users, S1 Test)
@@ -74,6 +78,10 @@ Random chance is **0.83%** (1/120). Uncloaked `f_bot` is calibrated at 95% valid
 - **Every naive mouse baseline fails anti-bot checks (`99.95% to 100.0%` Bot FPR).** On 125 Hz cursor streams, unsmoothed timing jitter or quantization creates `10^7 to 10^8 px/s^3` jerk spikes and unnatural speed bursts.
 - **Chaumeleon stays on the human kinematic manifold.** On Figure 3 diagnostics, `G_theta` closely matches real human jerk (`~10^6 px/s^3`) and speed distributions, sitting cleanly between overly smooth synthetic Bezier bots (`~10^5 px/s^3`) and noisy naive baselines (`10^7 to 10^8 px/s^3`), with exact **0.0000 px** click error on every config.
 - **Tight adaptive privacy ceiling.** While static re-ID drops by up to **25.6 percentage points** (`53.6% -> 28.0%`) and adaptive LightGBM drops from `31.0% -> 22.1%`, adaptive BiGRU/CNN still recover `47.5% to 49.8%`. Within a smooth `<= 12 px` click-pinned spatial envelope, macro-geometric traits of a 128-event cursor window (stroke length, angle, and pause rhythm) remain largely preserved and learnable by an attacker trained specifically on cloaked data.
+
+![SapiMouse Figure 1: Privacy-Humanity Pareto Frontier](assets/sapimouse_fig1_pareto.png)
+![SapiMouse Figure 2: Static vs. Adaptive Re-ID Gap](assets/sapimouse_fig2_gap.png)
+![SapiMouse Figure 3: Mouse Motor-Manifold Diagnostics](assets/sapimouse_fig3_manifold.png)
 
 ---
 
