@@ -61,6 +61,79 @@ def _ensure_config_key(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _pareto_indices(xs: np.ndarray, ys: np.ndarray) -> List[int]:
+    """Return indices of lower-left non-dominated Pareto frontier points (minimize x and y)."""
+    order = sorted(range(len(xs)), key=lambda i: (float(xs[i]), float(ys[i])))
+    frontier: List[int] = []
+    best_y = float("inf")
+    for idx in order:
+        if float(ys[idx]) < best_y - 1e-6:
+            frontier.append(idx)
+            best_y = float(ys[idx])
+    return frontier
+
+
+def _annotate_non_overlapping(
+    ax: plt.Axes,
+    candidates: List[tuple[float, float, str, str]],
+    xlim: tuple[float, float],
+    ylim: tuple[float, float],
+    avoid_pts: List[tuple[float, float]] | None = None,
+) -> None:
+    """Place short latency annotations with greedy collision avoidance against labels and markers."""
+    placed: List[tuple[float, float]] = []
+    markers = avoid_pts or []
+    # Candidate offsets in data coordinates (dx, dy) prioritizing clean spacing outside clusters
+    base_offsets = [
+        (-13.5, 4.0),
+        (13.0, 4.0),
+        (-13.5, -6.5),
+        (13.0, -6.5),
+        (0.0, -9.0),
+        (0.0, 9.0),
+        (-16.0, 11.5),
+        (15.5, 11.5),
+        (-16.0, -13.0),
+        (15.5, -13.0),
+    ]
+    x_min, x_max = xlim
+    y_min, y_max = ylim
+    box_w, box_h = 10.2, 5.8
+
+    for px, py, text, color in candidates:
+        offsets = (
+            [o for o in base_offsets if o[1] < 0] + [o for o in base_offsets if o[1] >= 0]
+            if py > 86.0
+            else ([o for o in base_offsets if o[1] > 0] + [o for o in base_offsets if o[1] <= 0] if py < 14.0 else base_offsets)
+        )
+        chosen = None
+        for dx, dy in offsets:
+            tx, ty = px + dx, py + dy
+            if not (x_min + 4.5 <= tx <= x_max - 6.0 and y_min + 3.5 <= ty <= y_max - 4.0):
+                continue
+            label_ok = all(abs(tx - ox) >= box_w or abs(ty - oy) >= box_h for ox, oy in placed)
+            marker_ok = all(abs(tx - mx) >= 5.5 or abs(ty - my) >= 4.2 for mx, my in markers)
+            if label_ok and marker_ok:
+                chosen = (tx, ty)
+                break
+        if chosen is None:
+            continue
+        placed.append(chosen)
+        ax.annotate(
+            text,
+            xy=(px, py),
+            xytext=chosen,
+            fontsize=7.5,
+            fontweight="bold",
+            color=color,
+            ha="center",
+            va="center",
+            bbox=dict(boxstyle="round,pad=0.16", fc="white", ec="none", alpha=0.88),
+            arrowprops=dict(arrowstyle="-", color="#666666", lw=0.75, alpha=0.7, shrinkA=2, shrinkB=4),
+            zorder=8,
+        )
+
+
 def plot_figure1_pareto(df: pd.DataFrame, out_dir: Path, track: str = "cmu", num_users: int = 51) -> None:
     """Figure 1: Adaptive User Re-ID Accuracy vs. Bot-Detection FPR Pareto Frontier."""
     df = _ensure_config_key(df)
@@ -76,53 +149,75 @@ def plot_figure1_pareto(df: pd.DataFrame, out_dir: Path, track: str = "cmu", num
         .fillna(0.0)
     )
 
-    fig, axes = plt.subplots(1, 2, figsize=(12.2, 4.8), sharey=True)
+    fig, axes = plt.subplots(1, 2, figsize=(12.6, 5.2), sharey=True)
     styles = {
-        "uncloaked": dict(color="#222222", marker="*", s=160, label="Uncloaked Human", zorder=6),
-        "uniform_jitter": dict(color="#d62728", marker="s", s=55, label="Uniform Jitter", zorder=3),
-        "halfnormal_jitter": dict(color="#ff7f0e", marker="^", s=60, label="Half-Normal Jitter", zorder=3),
-        "fixed_quantization": dict(color="#9467bd", marker="D", s=55, label="Fixed-Tick Quant.", zorder=3),
-        "causal_cloaker_det": dict(color="#7f7f7f", marker="X", s=70, label="Causal G_theta (z=0)", zorder=4),
-        "causal_cloaker_stoch": dict(color="#1f77b4", marker="o", s=70, label="Causal G_theta (z~N(0,I))", zorder=5),
+        "uncloaked": dict(color="#222222", marker="*", s=175, label="Uncloaked Human", zorder=7),
+        "uniform_jitter": dict(color="#d62728", marker="s", s=52, label="Uniform Jitter", zorder=3),
+        "halfnormal_jitter": dict(color="#ff7f0e", marker="^", s=58, label="Half-Normal Jitter", zorder=3),
+        "fixed_quantization": dict(color="#9467bd", marker="D", s=52, label="Fixed-Tick Quant.", zorder=3),
+        "causal_cloaker_det": dict(color="#7f7f7f", marker="X", s=68, label=r"Causal $G_\theta$ ($\mathbf{z}=0$)", zorder=4),
+        "causal_cloaker_stoch": dict(color="#1f77b4", marker="o", s=68, label=r"Causal $G_\theta$ ($\mathbf{z}\sim\mathcal{N}(0,I_8)$)", zorder=5),
     }
 
     bot_cols = [
-        ("bot_stat_mean", "vs. Static Multi-Scale Bot Detector f_bot"),
+        ("bot_stat_mean", r"vs. Static Multi-Scale Bot Detector $f_{\mathrm{bot}}$"),
         ("bot_unseen_mean", "vs. External Unseen LightGBM Bot Auditor"),
     ]
     chance_pct = 100.0 / max(num_users, 1)
+    xlim = (-1.0, 102.0)
+    ylim = (-3.0, 105.0)
 
     for ax, (bot_col, subtitle) in zip(axes, bot_cols):
         ax.axvline(chance_pct, color="#2ca02c", ls="--", lw=1.2, label=f"Random Chance ({chance_pct:.2f}%)")
-        ax.axhline(5.0, color="#555555", ls=":", lw=1.2, label="Uncloaked Calibrated FPR (5%)")
+        ax.axhline(5.0, color="#555555", ls=":", lw=1.2, label="Calibrated Human FPR (5%)")
+
+        label_candidates: List[tuple[float, float, str, str]] = []
 
         for fam, st in styles.items():
-            sub = agg[agg["family"] == fam].sort_values("lag_mean")
+            sub = agg[agg["family"] == fam].sort_values("lag_mean").reset_index(drop=True)
             if sub.empty:
                 continue
-            x = sub["reid_mean"] * 100.0
-            y = sub[bot_col] * 100.0
-            if fam in ("uniform_jitter", "halfnormal_jitter", "fixed_quantization"):
-                ax.plot(x, y, color=st["color"], lw=1.2, alpha=0.65)
-            ax.scatter(x, y, **{k: v for k, v in st.items() if k != "label"}, label=st["label"])
-            for _, row in sub.iterrows():
-                if fam in ("causal_cloaker_stoch", "uniform_jitter", "fixed_quantization"):
-                    ax.annotate(
-                        f"{row['lag_mean']:.0f}ms",
-                        (row["reid_mean"] * 100.0 + 0.8, row[bot_col] * 100.0 + 0.8),
-                        fontsize=7,
-                        alpha=0.8,
-                    )
+            x = (sub["reid_mean"] * 100.0).to_numpy()
+            y = (sub[bot_col] * 100.0).to_numpy()
+            lags = sub["lag_mean"].to_numpy()
 
+            if fam in ("uniform_jitter", "halfnormal_jitter", "fixed_quantization"):
+                ax.plot(x, y, color=st["color"], lw=1.25, alpha=0.65, zorder=2)
+            ax.scatter(x, y, **{k: v for k, v in st.items() if k != "label"}, label=st["label"])
+
+            if fam == "causal_cloaker_stoch":
+                pf_idx = _pareto_indices(x, y)
+                if len(pf_idx) >= 2:
+                    ax.plot(x[pf_idx], y[pf_idx], color="#1f77b4", lw=1.8, ls="-", alpha=0.85, zorder=4)
+                for idx in pf_idx:
+                    label_candidates.append((float(x[idx]), float(y[idx]), f"{lags[idx]:.0f}ms", "#104e8b"))
+            elif fam == "uniform_jitter" and len(sub) >= 1:
+                for idx in sorted({0, len(sub) - 1}):
+                    label_candidates.append((float(x[idx]), float(y[idx]), f"{lags[idx]:.0f}ms", "#a61c1c"))
+            elif fam == "fixed_quantization" and len(sub) >= 1:
+                idx = len(sub) - 1
+                label_candidates.append((float(x[idx]), float(y[idx]), f"{lags[idx]:.0f}ms", "#6a3d9a"))
+
+        all_pts = [(float(r["reid_mean"]) * 100.0, float(r[bot_col]) * 100.0) for _, r in agg.iterrows()]
+        _annotate_non_overlapping(ax, label_candidates, xlim, ylim, avoid_pts=all_pts)
         ax.set_title(subtitle)
         ax.set_xlabel("Worst-Case Adaptive Re-ID Top-1 Accuracy (%)  [Lower = Better]")
-        ax.set_xlim(-1.0, 102.0)
-        ax.set_ylim(-2.0, 104.0)
+        ax.set_xlim(*xlim)
+        ax.set_ylim(*ylim)
 
     axes[0].set_ylabel("Bot-Detection FPR at 95% TPR (%)  [Lower = Better]")
-    axes[1].legend(loc="upper left", frameon=True, framealpha=0.9)
-    fig.suptitle(f"Figure 1: The Privacy–Humanity Pareto Frontier ({track})", fontweight="bold")
-    fig.tight_layout()
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        ncol=4,
+        frameon=True,
+        framealpha=0.95,
+        bbox_to_anchor=(0.5, 0.935),
+    )
+    fig.suptitle(f"Figure 1: The Privacy-Humanity Pareto Frontier ({track})", fontweight="bold", y=0.99)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.82))
     prefix = "" if track == "cmu" else f"{track}_"
     for ext in ("png", "pdf"):
         fig.savefig(out_dir / f"{prefix}fig1_pareto_frontier.{ext}", bbox_inches="tight")
@@ -140,7 +235,7 @@ def plot_figure2_static_vs_adaptive(df: pd.DataFrame, out_dir: Path, track: str 
     det = df[df["family"] == "causal_cloaker_det"]
     if not det.empty:
         best_det_key = det.groupby("config_key")["static_reid_top1"].mean().idxmin()
-        groups.append(("Deterministic G_theta\n(z=0)", det[det["config_key"] == best_det_key]))
+        groups.append((r"Deterministic $G_\theta$" + "\n" + r"($\mathbf{z}=0$)", det[det["config_key"] == best_det_key]))
 
     stoch = df[df["family"] == "causal_cloaker_stoch"]
     if not stoch.empty:
@@ -148,13 +243,13 @@ def plot_figure2_static_vs_adaptive(df: pd.DataFrame, out_dir: Path, track: str 
         feasible = stoch_agg[(stoch_agg["static_bot_fpr"] <= 0.25) & (stoch_agg["median_lag_ms"] <= 80.0)]
         cand = feasible if not feasible.empty else stoch_agg
         best_stoch_key = cand.loc[cand["adaptive_max_reid_top1"].idxmin(), "config_key"]
-        groups.append(("Stochastic G_theta\n(z~N(0,I_8))", stoch[stoch["config_key"] == best_stoch_key]))
+        groups.append((r"Stochastic $G_\theta$" + "\n" + r"($\mathbf{z}\sim\mathcal{N}(0,I_8)$)", stoch[stoch["config_key"] == best_stoch_key]))
 
     if len(groups) < 2:
         return
 
     metrics = [
-        ("static_reid_top1", "Static f_id (BiGRU)", "#4c72b0"),
+        ("static_reid_top1", r"Static $f_{\mathrm{id}}$ (BiGRU)", "#4c72b0"),
         ("adaptive_bigru_top1", "Adaptive BiGRU", "#dd8452"),
         ("adaptive_cnn_top1", "Adaptive 1D-CNN", "#55a868"),
         ("adaptive_lgbm_top1", "Adaptive LightGBM", "#c44e52"),
@@ -164,8 +259,10 @@ def plot_figure2_static_vs_adaptive(df: pd.DataFrame, out_dir: Path, track: str 
     width = 0.19
     fig, ax = plt.subplots(figsize=(8.6, 4.6))
 
+    all_means: List[float] = []
     for idx, (col, label, color) in enumerate(metrics):
         means = [g_df[col].mean() * 100.0 for _, g_df in groups]
+        all_means.extend(means)
         has_multi = any(len(g_df) > 1 for _, g_df in groups)
         stds = [g_df[col].std(ddof=0) * 100.0 if len(g_df) > 1 else 0.0 for _, g_df in groups]
         bars = ax.bar(
@@ -178,16 +275,17 @@ def plot_figure2_static_vs_adaptive(df: pd.DataFrame, out_dir: Path, track: str 
             color=color,
         )
         for b, m in zip(bars, means):
-            ax.text(b.get_x() + b.get_width() / 2.0, m + 1.5, f"{m:.1f}%", ha="center", va="bottom", fontsize=7.5)
+            ax.text(b.get_x() + b.get_width() / 2.0, m + 1.2, f"{m:.1f}%", ha="center", va="bottom", fontsize=7.8)
 
     chance_pct = 100.0 / max(num_users, 1)
+    y_top = min(108.0, max(all_means) + 22.0) if all_means else 108.0
     ax.axhline(chance_pct, color="#222222", ls="--", lw=1.2, label=f"Random Chance ({chance_pct:.2f}%)")
     ax.set_xticks(x)
     ax.set_xticklabels([name for name, _ in groups])
-    ax.set_ylim(0, 108)
+    ax.set_ylim(0, y_top)
     ax.set_ylabel("Session-Disjoint User Re-ID Top-1 Accuracy (%)")
     ax.set_title(f"Figure 2: Static vs. Adaptive Re-ID Gap ({track})", fontweight="bold")
-    ax.legend(loc="upper right", frameon=True)
+    ax.legend(loc="upper right", frameon=True, ncol=2 if y_top < 85 else 1)
     fig.tight_layout()
     prefix = "" if track == "cmu" else f"{track}_"
     for ext in ("png", "pdf"):
@@ -236,7 +334,7 @@ def plot_figure3_manifold(
 
     traces: Dict[str, Dict[str, List[np.ndarray]]] = {
         k: {"UD": [], "H": [], "dt": []}
-        for k in ("Real Human", "Half-Normal Jitter (50ms)", "Fixed-Tick Quant (50ms)", "Causal Cloaker G_theta")
+        for k in ("Real Human", "Half-Normal Jitter (50ms)", "Fixed-Tick Quant (50ms)", r"Causal Cloaker $G_\theta$")
     }
 
     torch.manual_seed(42)
@@ -251,7 +349,7 @@ def plot_figure3_manifold(
             "Real Human": apply_uncloaked(rt, dp, up, cfg.eps_min_sec, ki, iu),
             "Half-Normal Jitter (50ms)": apply_halfnormal_causal_jitter(rt, dp, up, 0.050, 0.300, cfg.eps_min_sec, None, ki, iu),
             "Fixed-Tick Quant (50ms)": apply_fixed_tick_quantization(rt, dp, up, 0.050, cfg.eps_min_sec, ki, iu),
-            "Causal Cloaker G_theta": cloaker(rt, ki, iu, dp, up),
+            r"Causal Cloaker $G_\theta$": cloaker(rt, ki, iu, dp, up),
         }
         for label, fdict in outputs.items():
             traces[label]["UD"].append(fdict["UD"].cpu().numpy().reshape(-1) * 1000.0)
@@ -263,7 +361,7 @@ def plot_figure3_manifold(
         "Real Human": ("#222222", "-"),
         "Half-Normal Jitter (50ms)": ("#ff7f0e", "--"),
         "Fixed-Tick Quant (50ms)": ("#9467bd", ":"),
-        "Causal Cloaker G_theta": ("#1f77b4", "-"),
+        r"Causal Cloaker $G_\theta$": ("#1f77b4", "-"),
     }
 
     for label, (col, ls) in palette.items():
@@ -366,7 +464,7 @@ def plot_figure3_mouse_manifold(
             "Quadratic Bezier Bot",
             "Half-Normal Jitter (50ms)",
             "Fixed-Tick Quant (50ms)",
-            "Causal Cloaker G_theta",
+            r"Causal Cloaker $G_\theta$",
         )
     }
     torch.manual_seed(42)
@@ -379,7 +477,7 @@ def plot_figure3_mouse_manifold(
             "Quadratic Bezier Bot": generate_bezier_mouse_bot_batch(rt, xy, ck, cfg.eps_min_sec),
             "Half-Normal Jitter (50ms)": apply_mouse_halfnormal_jitter(rt, xy, ck, 0.050, 3.0, 0.300, cfg.r_max_px, cfg.eps_min_sec),
             "Fixed-Tick Quant (50ms)": apply_mouse_quantization(rt, xy, ck, 0.050, cfg.eps_min_sec),
-            "Causal Cloaker G_theta": cloaker(rt, xy, ck),
+            r"Causal Cloaker $G_\theta$": cloaker(rt, xy, ck),
         }
         for label, fdict in outputs.items():
             traces[label]["jerk"].append(np.log10(np.abs(fdict["jerk"].cpu().numpy().reshape(-1)) + 1.0))
@@ -391,7 +489,7 @@ def plot_figure3_mouse_manifold(
         "Quadratic Bezier Bot": ("#d62728", "-."),
         "Half-Normal Jitter (50ms)": ("#ff7f0e", "--"),
         "Fixed-Tick Quant (50ms)": ("#9467bd", ":"),
-        "Causal Cloaker G_theta": ("#1f77b4", "-"),
+        r"Causal Cloaker $G_\theta$": ("#1f77b4", "-"),
     }
     for label, (col, ls) in palette.items():
         j_vals = np.concatenate(traces[label]["jerk"])
