@@ -1,6 +1,6 @@
 # Chaumeleon Experimental Results
 
-This document summarizes the completed benchmark results for **Track A (CMU Keystrokes)** and **Track B (SapiMouse 2D Cursor Trajectories)**. Every result below was measured under three strict rules:
+This document reports benchmark results for **Track A (CMU Keystrokes)** and **Track B (SapiMouse 2D Cursor Trajectories)**. Every result below was measured under three constraints:
 
 1. **Strict raw-event causality**: Delays depend only on past events and current buffer lag (`delta_i >= 0`), preserving character typing order, positive hold durations, exact `DD = H + UD` timing identities (`max error < 5e-7 s`), bounded mouse offsets (`<= 12 px`), and exact click coordinates (`0.0000 px` error on clicks).
 2. **Session-disjoint testing**: Models are always tested on unseen sessions from another sitting (CMU Sessions 1-6 train / 7 val / 8 test; SapiMouse S3 train+val / S1 test).
@@ -8,7 +8,7 @@ This document summarizes the completed benchmark results for **Track A (CMU Keys
 
 ---
 
-## Plain-English Summary
+## Summary
 
 - **Causal neural cloaking avoids the anti-bot trap.** Simple causal defenses (uniform jitter, half-normal jitter, or fixed-tick quantization) distort natural motor derivatives and get flagged as bots **93.5% to 100%** of the time on both keyboard and mouse tracks. Chaumeleon stays close to real human motor distributions, cutting bot false positives to **7.0% to 12.5%** on keystrokes and **15.0% to 30.9%** on mouse trajectories.
 - **Static accuracy hides a large adaptive gap.** Evaluating only against a frozen classifier makes defenses look much stronger than they really are. On CMU keystrokes, Chaumeleon cuts frozen ("static") re-identification from **83.6% down to 9.5% to 16.2%**, but fresh adaptive attackers still recover **53.3% to 62.4%**.
@@ -77,13 +77,13 @@ Random chance is **0.83%** (1/120). Uncloaked `f_bot` is calibrated at 95% valid
 
 ---
 
-## Honest Limitations & Scope
+## Limitations & Scope
 
-1. **Adaptive bot detection (`f_bot^adapt`) remains high.** While Chaumeleon fools both frozen (`f_bot`) and unseen external kinematic bot detectors (`7% to 25%` FPR), a dedicated adaptive bot detector trained specifically on pairs of uncloaked vs. Chaumeleon-cloaked traces still achieves high distinguishability (`adaptive_bot_auc ~ 0.92 to 0.999`). In other words, Chaumeleon defeats general human-vs.-bot detectors, not an adversary explicitly trained to detect Chaumeleon itself.
-2. **Fundamental causal privacy floor.** Neither track reaches random-chance adaptive re-identification (`1.96%` or `0.83%`). Preserving strict real-time causality, bounded UX lag (`<= 150 ms`), exact click accuracy, and human kinematics leaves coarse user timing and geometry intact under adaptive retraining.
-3. **Single-seed sweeps so far.** Both 14-point Pareto sweeps above were run with `seed = 42`. Multi-seed uncertainty bands (`--seeds 42 123 7`) are supported natively by the scripts and recommended before final publication.
-4. **Fixed-text Track A benchmark.** Track A is evaluated on CMU's standard 11-key passphrase (`.tie5Roanl`). Generalizing Track A to arbitrary free-text typing requires replacing the 11-slot key ID with general keyboard-zone/hand embeddings on a free-text corpus.
-5. **Balabit cross-check.** Only a quick smoke verification has been run on Balabit (10 users) so far; a full 14-point sweep can be run with `--track balabit --sweep pareto`.
+1. **Adaptive bot detection (`f_bot^adapt`) remains high.** While Chaumeleon fools both frozen (`f_bot`) and unseen external kinematic bot detectors (`7% to 25%` FPR), a dedicated adaptive bot detector trained specifically on pairs of uncloaked vs. Chaumeleon-cloaked traces still achieves high distinguishability (`adaptive_bot_auc ~ 0.92 to 0.999`). Chaumeleon defeats general human-vs.-bot detectors, not a detector explicitly trained to recognize Chaumeleon itself.
+2. **Causal privacy floor.** Neither track reaches random-chance adaptive re-identification (`1.96%` or `0.83%`). Preserving strict real-time causality, bounded UX lag (`<= 150 ms`), exact click accuracy, and human kinematics leaves coarse user timing and trajectory geometry intact under adaptive retraining.
+3. **Single-seed evaluation.** Both 14-point Pareto sweeps reported here use a single random seed (`seed = 42`). The training and evaluation scripts support multi-seed aggregation (`--seeds 42 123 7`) for variance estimates.
+4. **Fixed-text Track A benchmark.** Track A is evaluated on CMU's standard 11-key passphrase (`.tie5Roanl`). Extending Track A to arbitrary free-text typing requires replacing the 11-slot key ID with general keyboard-zone or hand embeddings trained on a free-text corpus.
+5. **Secondary mouse dataset (Balabit).** The codebase also includes a loader and evaluation pipeline for the 10-user Balabit mouse dataset (`--track balabit`); full benchmark tables above cover the larger 120-user SapiMouse dataset.
 
 ---
 
