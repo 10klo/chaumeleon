@@ -113,7 +113,7 @@ def test_live_demo_engine_and_http_roundtrip():
         with urllib.request.urlopen(f"{base_url}/", timeout=2.0) as resp:
             html = resp.read().decode("utf-8")
             assert resp.status == 200
-            assert "chaumeleon: Live Causal Behavioral Cloaking" in html
+            assert "Chaumeleon: Live Causal Behavioral Cloaking" in html
 
         req = urllib.request.Request(
             f"{base_url}/api/analyze/keystroke",

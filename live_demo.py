@@ -665,7 +665,7 @@ DEMO_HTML = """<!DOCTYPE html>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>chaumeleon: Live Causal Behavioral Cloaking Lab</title>
+  <title>Chaumeleon: Live Causal Behavioral Cloaking Lab</title>
   <style>
     :root {
       --bg-light: #f4f6f9;
@@ -1052,7 +1052,7 @@ DEMO_HTML = """<!DOCTYPE html>
   <div class="shell">
     <header class="topbar">
       <div class="brand">
-        <h1>chaumeleon: Live Causal Behavioral Cloaking</h1>
+        <h1>Chaumeleon: Live Causal Behavioral Cloaking</h1>
         <p>Strictly raw-event causal defense: preserves motor-cognitive manifold while defeating re-identification.</p>
       </div>
       <div class="toolbar">
@@ -1149,7 +1149,7 @@ DEMO_HTML = """<!DOCTYPE html>
     </main>
 
     <footer>
-      chaumeleon local telemetry lab &bull; all inference runs locally on your saved checkpoints
+      Chaumeleon local telemetry lab &bull; all inference runs locally on your saved checkpoints
     </footer>
   </div>
 
