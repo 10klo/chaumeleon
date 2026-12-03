@@ -1,4 +1,4 @@
-"""Central configuration and run-key utilities for Experiment II (Real Slim Shady)."""
+"""Central configuration and run-key utilities for Chaumeleon."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ class TrackAConfig:
     id_hidden_dim: int = 128
     id_num_layers: int = 2
     id_dropout: float = 0.2
-    bot_channels: int = 64
+    bot_channels: int = 48
     cloaker_hidden_dim: int = 64
     cloaker_num_layers: int = 2
     z_dim: int = 8
