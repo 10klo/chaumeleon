@@ -350,14 +350,34 @@ class DemoEngine:
                 self.mouse_cloakers[d.name] = m
                 self.mouse_cloaker_meta[d.name] = meta
 
+    @staticmethod
+    def _select_default(
+        cloakers: Dict[str, Any],
+        meta_map: Dict[str, Dict[str, Any]],
+        preferred_prefixes: List[str],
+    ) -> Optional[str]:
+        if not cloakers:
+            return None
+        for pref in preferred_prefixes:
+            for k in sorted(cloakers.keys()):
+                if k.startswith(pref):
+                    return k
+        stoch = sorted(k for k, m in meta_map.items() if int(m.get("z_dim", 0)) > 0)
+        return stoch[0] if stoch else sorted(cloakers.keys())[0]
+
     def _pick_cmu_checkpoint(self, requested: Optional[str]) -> str:
         self.refresh_checkpoints()
         if not self.cmu_cloakers:
             raise HTTPException(status_code=503, detail="No trained CMU cloaker checkpoint found under runs/cmu/.")
         if requested and requested in self.cmu_cloakers:
             return requested
-        stoch = [k for k, m in self.cmu_cloaker_meta.items() if int(m.get("z_dim", 0)) > 0]
-        return stoch[0] if stoch else sorted(self.cmu_cloakers.keys())[0]
+        chosen = self._select_default(
+            self.cmu_cloakers,
+            self.cmu_cloaker_meta,
+            ["cmu_dmax150_lid2_llat0.5_z8", "cmu_dmax100_lid2_llat0.5_z8"],
+        )
+        assert chosen is not None
+        return chosen
 
     def _pick_mouse_checkpoint(self, requested: Optional[str]) -> str:
         self.refresh_checkpoints()
@@ -365,8 +385,13 @@ class DemoEngine:
             raise HTTPException(status_code=503, detail="No trained SapiMouse cloaker checkpoint found under runs/sapimouse/.")
         if requested and requested in self.mouse_cloakers:
             return requested
-        stoch = [k for k, m in self.mouse_cloaker_meta.items() if int(m.get("z_dim", 0)) > 0]
-        return stoch[0] if stoch else sorted(self.mouse_cloakers.keys())[0]
+        chosen = self._select_default(
+            self.mouse_cloakers,
+            self.mouse_cloaker_meta,
+            ["sapimouse_dmax60_lid2_llat0.5_z8", "sapimouse_dmax60_lid5_llat0.1_z8"],
+        )
+        assert chosen is not None
+        return chosen
 
     def get_status(self) -> Dict[str, Any]:
         self.refresh_checkpoints()
@@ -376,9 +401,10 @@ class DemoEngine:
                 "num_users": len(self.cmu_subjects),
                 "test_samples": len(self.cmu_datasets["test"]) if self.cmu_ready else 0,
                 "checkpoints": sorted(self.cmu_cloakers.keys()),
-                "default_checkpoint": (
-                    next((k for k, m in self.cmu_cloaker_meta.items() if int(m.get("z_dim", 0)) > 0), None)
-                    or (sorted(self.cmu_cloakers.keys())[0] if self.cmu_cloakers else None)
+                "default_checkpoint": self._select_default(
+                    self.cmu_cloakers,
+                    self.cmu_cloaker_meta,
+                    ["cmu_dmax150_lid2_llat0.5_z8", "cmu_dmax100_lid2_llat0.5_z8"],
                 ),
             },
             "sapimouse": {
@@ -386,9 +412,10 @@ class DemoEngine:
                 "num_users": 120 if self.mouse_ready else 0,
                 "test_samples": len(self.mouse_datasets["test"]) if self.mouse_ready else 0,
                 "checkpoints": sorted(self.mouse_cloakers.keys()),
-                "default_checkpoint": (
-                    next((k for k, m in self.mouse_cloaker_meta.items() if int(m.get("z_dim", 0)) > 0), None)
-                    or (sorted(self.mouse_cloakers.keys())[0] if self.mouse_cloakers else None)
+                "default_checkpoint": self._select_default(
+                    self.mouse_cloakers,
+                    self.mouse_cloaker_meta,
+                    ["sapimouse_dmax60_lid2_llat0.5_z8", "sapimouse_dmax60_lid5_llat0.1_z8"],
                 ),
             },
         }
@@ -934,6 +961,8 @@ DEMO_HTML = """<!DOCTYPE html>
       border: 1px solid currentColor;
       text-transform: uppercase;
       letter-spacing: 0.03em;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
 
     .badge.pass { color: var(--pass); }
