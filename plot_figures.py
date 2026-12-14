@@ -233,17 +233,50 @@ def plot_figure2_static_vs_adaptive(df: pd.DataFrame, out_dir: Path, track: str 
         groups.append(("Uncloaked\nBaseline", uncloaked))
 
     det = df[df["family"] == "causal_cloaker_det"]
-    if not det.empty:
-        best_det_key = det.groupby("config_key")["static_reid_top1"].mean().idxmin()
-        groups.append((r"Deterministic $G_\theta$" + "\n" + r"($\mathbf{z}=0$)", det[det["config_key"] == best_det_key]))
-
     stoch = df[df["family"] == "causal_cloaker_stoch"]
-    if not stoch.empty:
-        stoch_agg = stoch.groupby("config_key", as_index=False).mean(numeric_only=True)
-        feasible = stoch_agg[(stoch_agg["static_bot_fpr"] <= 0.25) & (stoch_agg["median_lag_ms"] <= 80.0)]
-        cand = feasible if not feasible.empty else stoch_agg
-        best_stoch_key = cand.loc[cand["adaptive_max_reid_top1"].idxmin(), "config_key"]
-        groups.append((r"Stochastic $G_\theta$" + "\n" + r"($\mathbf{z}\sim\mathcal{N}(0,I_8)$)", stoch[stoch["config_key"] == best_stoch_key]))
+    matched_title_suffix = ""
+    if not det.empty and not stoch.empty and {"delta_max_ms", "lambda_id", "lambda_lat"}.issubset(df.columns):
+        det_agg = det.groupby(["config_key", "delta_max_ms", "lambda_id", "lambda_lat"], as_index=False).mean(numeric_only=True)
+        stoch_agg = stoch.groupby(["config_key", "delta_max_ms", "lambda_id", "lambda_lat"], as_index=False).mean(numeric_only=True)
+        pairs = stoch_agg.merge(
+            det_agg[["config_key", "delta_max_ms", "lambda_id", "lambda_lat"]],
+            on=["delta_max_ms", "lambda_id", "lambda_lat"],
+            suffixes=("_stoch", "_det"),
+        )
+        if not pairs.empty:
+            feas = pairs[
+                (pairs["static_bot_fpr"] <= 0.25)
+                & (pairs["unseen_bot_fpr"] <= 0.30)
+                & (pairs["median_lag_ms"] <= 80.0)
+            ]
+            if feas.empty:
+                feas = pairs[pairs["static_bot_fpr"] <= 0.25]
+            cand = feas if not feas.empty else pairs
+            best_row = cand.loc[cand["adaptive_max_reid_top1"].idxmin()]
+            best_det_key = str(best_row["config_key_det"])
+            best_stoch_key = str(best_row["config_key_stoch"])
+            matched_title_suffix = (
+                f", matched dmax={int(round(float(best_row['delta_max_ms'])))}ms"
+            )
+            groups.append((r"Deterministic $G_\theta$" + "\n" + r"($\mathbf{z}=0$)", det[det["config_key"] == best_det_key]))
+            groups.append((r"Stochastic $G_\theta$" + "\n" + r"($\mathbf{z}\sim\mathcal{N}(0,I_8)$)", stoch[stoch["config_key"] == best_stoch_key]))
+        else:
+            best_det_key = det.groupby("config_key")["static_reid_top1"].mean().idxmin()
+            groups.append((r"Deterministic $G_\theta$" + "\n" + r"($\mathbf{z}=0$)", det[det["config_key"] == best_det_key]))
+            feas = stoch_agg[(stoch_agg["static_bot_fpr"] <= 0.25) & (stoch_agg["unseen_bot_fpr"] <= 0.30) & (stoch_agg["median_lag_ms"] <= 80.0)]
+            cand = feas if not feas.empty else stoch_agg
+            best_stoch_key = cand.loc[cand["adaptive_max_reid_top1"].idxmin(), "config_key"]
+            groups.append((r"Stochastic $G_\theta$" + "\n" + r"($\mathbf{z}\sim\mathcal{N}(0,I_8)$)", stoch[stoch["config_key"] == best_stoch_key]))
+    else:
+        if not det.empty:
+            best_det_key = det.groupby("config_key")["static_reid_top1"].mean().idxmin()
+            groups.append((r"Deterministic $G_\theta$" + "\n" + r"($\mathbf{z}=0$)", det[det["config_key"] == best_det_key]))
+        if not stoch.empty:
+            stoch_agg = stoch.groupby("config_key", as_index=False).mean(numeric_only=True)
+            feasible = stoch_agg[(stoch_agg["static_bot_fpr"] <= 0.25) & (stoch_agg["unseen_bot_fpr"] <= 0.30) & (stoch_agg["median_lag_ms"] <= 80.0)]
+            cand = feasible if not feasible.empty else stoch_agg
+            best_stoch_key = cand.loc[cand["adaptive_max_reid_top1"].idxmin(), "config_key"]
+            groups.append((r"Stochastic $G_\theta$" + "\n" + r"($\mathbf{z}\sim\mathcal{N}(0,I_8)$)", stoch[stoch["config_key"] == best_stoch_key]))
 
     if len(groups) < 2:
         return
@@ -284,7 +317,7 @@ def plot_figure2_static_vs_adaptive(df: pd.DataFrame, out_dir: Path, track: str 
     ax.set_xticklabels([name for name, _ in groups])
     ax.set_ylim(0, y_top)
     ax.set_ylabel("Session-Disjoint User Re-ID Top-1 Accuracy (%)")
-    ax.set_title(f"Figure 2: Static vs. Adaptive Re-ID Gap ({track})", fontweight="bold")
+    ax.set_title(f"Figure 2: Static vs. Adaptive Re-ID Gap ({track}{matched_title_suffix})", fontweight="bold")
     ax.legend(loc="upper right", frameon=True, ncol=2 if y_top < 85 else 1)
     fig.tight_layout()
     prefix = "" if track == "cmu" else f"{track}_"
@@ -311,7 +344,9 @@ def plot_figure3_manifold(
     if stoch.empty:
         return
     stoch_agg = stoch.groupby("name", as_index=False).mean(numeric_only=True)
-    feasible = stoch_agg[stoch_agg["static_bot_fpr"] <= 0.25]
+    feasible = stoch_agg[(stoch_agg["static_bot_fpr"] <= 0.25) & (stoch_agg["unseen_bot_fpr"] <= 0.30)]
+    if feasible.empty:
+        feasible = stoch_agg[stoch_agg["static_bot_fpr"] <= 0.25]
     cand = feasible if not feasible.empty else stoch_agg
     best_name = cand.loc[cand["adaptive_max_reid_top1"].idxmin(), "name"]
 
@@ -433,7 +468,9 @@ def plot_figure3_mouse_manifold(
         stoch["config_key"] = stoch["name"]
     stoch["config_key"] = stoch["config_key"].fillna(stoch["name"])
     stoch_agg = stoch.groupby("config_key", as_index=False).mean(numeric_only=True)
-    feasible = stoch_agg[stoch_agg["static_bot_fpr"] <= 0.25]
+    feasible = stoch_agg[(stoch_agg["static_bot_fpr"] <= 0.25) & (stoch_agg["unseen_bot_fpr"] <= 0.30)]
+    if feasible.empty:
+        feasible = stoch_agg[stoch_agg["static_bot_fpr"] <= 0.25]
     cand = feasible if not feasible.empty else stoch_agg
     best_cfg = cand.loc[cand["adaptive_max_reid_top1"].idxmin(), "config_key"]
     best_name = str(stoch[stoch["config_key"] == best_cfg].iloc[0]["name"])
