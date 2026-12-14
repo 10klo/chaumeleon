@@ -18,7 +18,7 @@ This project implements a lightweight, strictly causal neural cloaker that buffe
 
 Full benchmark tables, ablations, and limitations are documented in [RESULTS.md](RESULTS.md).
 
-- **Track A (CMU Keystrokes, 51 users, Session 8 test)**: Cuts static re-identification from `83.6%` to `10.9%–16.2%` and worst-case adaptive re-identification from `84.8%` to `54.1%–58.7%` while keeping static bot false positives at `7.0%–12.5%` (vs. `93.5%–100%` for naive jitter and fixed-tick quantization). Per-session stochasticity (`z ~ N(0, I_8)`) consistently reduces adaptive re-ID by `4.3–11.8 pp` over deterministic cloaking (`z = 0`).
+- **Track A (CMU Keystrokes, 51 users, Session 8 test)**: Cuts static re-identification from `83.6%` to `10.9%–15.4%` and worst-case adaptive re-identification from `84.2%` to `54.1%–56.6%` while keeping static bot false positives at `12.5%–13.1%` (down to `9.0%` at lower latency caps, vs. `94.9%–100%` for medium-to-large naive jitter and fixed-tick quantization). Per-session stochasticity (`z ~ N(0, I_8)`) consistently reduces adaptive re-ID by `4.3–11.8 pp` over deterministic cloaking (`z = 0`).
 - **Track B (SapiMouse 2D Cursor, 120 users, S1 test)**: Cuts static re-ID from `53.6%` to `28.0%–42.3%` while avoiding the `100%` naive bot-detection wall (`15.0%–30.9%` static bot FPR) with exact `0.0000 px` click error; adaptive neural attackers still recover `47.5%–49.8%` from macro-trajectory geometry inside the `<= 12 px` click-pinned spatial bound.
 
 ![CMU Keystrokes Privacy-Humanity Pareto Frontier](assets/cmu_fig1_pareto.png)

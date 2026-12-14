@@ -10,8 +10,8 @@ This document reports benchmark results for **Track A (CMU Keystrokes)** and **T
 
 ## Summary
 
-- **Causal neural cloaking avoids the anti-bot trap.** Simple causal defenses (uniform jitter, half-normal jitter, or fixed-tick quantization) distort natural motor derivatives and get flagged as bots **93.5% to 100%** of the time on both keyboard and mouse tracks. Chaumeleon stays close to real human motor distributions, cutting bot false positives to **7.0% to 12.5%** on keystrokes and **15.0% to 30.9%** on mouse trajectories.
-- **Static accuracy hides a large adaptive gap.** Evaluating only against a frozen classifier makes defenses look much stronger than they really are. On CMU keystrokes, Chaumeleon cuts frozen ("static") re-identification from **83.6% down to 9.5% to 16.2%**, but fresh adaptive attackers still recover **53.3% to 62.4%**.
+- **Causal neural cloaking avoids the anti-bot trap.** Simple causal defenses (medium-to-large uniform jitter, half-normal jitter, or fixed-tick quantization) distort natural motor derivatives and get flagged as bots **94.9% to 100%** of the time on both keyboard and mouse tracks (`77.5%` even at `uniform_60ms` on CMU). Chaumeleon stays close to real human motor distributions, keeping static bot false positives at **9.0% to 13.1%** across balanced keystroke operating points and **15.0% to 30.9%** on mouse trajectories.
+- **Static accuracy hides a large adaptive gap.** Evaluating only against a frozen classifier makes defenses look much stronger than they really are. On CMU keystrokes, Chaumeleon cuts frozen ("static") re-identification from **83.6% down to 9.5% to 15.4%**, but fresh adaptive attackers still recover **53.3% to 62.4%**.
 - **Per-session randomness (`z ~ N(0, I_8)`) consistently helps.** Across every matched latency cap on CMU (60, 100, and 150 ms), injecting fresh per-session latent noise lowers worst-case adaptive re-identification by **4.3 to 11.8 percentage points** compared to a deterministic cloaker (`z = 0`).
 - **2D mouse trajectories are harder to cloak adaptively than 1D keystroke timing.** On SapiMouse (120 users), Chaumeleon cuts static re-ID nearly in half (**53.6% -> 28.0%**) and avoids the **100%** naive bot-detection wall while keeping click error at exact **0.0000 px**, but adaptive neural attackers still recover **47.5% to 49.8%** from unperturbed macro-geometry (sweep angles, path length, and pause cadence).
 
@@ -23,18 +23,18 @@ Random chance is **1.96%** (1/51). Uncloaked `f_bot` is calibrated at 95% valida
 
 | Defense | Static Top-1 | Adaptive Max (BiGRU / CNN / LGB) | Static Bot FPR | Unseen Bot FPR | Median Lag | p95 Lag |
 |---|---:|---:|---:|---:|---:|---:|
-| `uncloaked` | 83.6% | **84.8%** (84.8 / 84.7 / 82.4) | 5.7% | 6.9% | 0.0 ms | 0.0 ms |
-| `uniform_60ms` | 43.1% | 71.5% (71.2 / 71.5 / 67.5) | 85.7% | 85.1% | 30.8 ms | 57.1 ms |
-| `uniform_100ms` | 23.7% | 61.1% (61.1 / 59.3 / 58.1) | 98.5% | 99.1% | 52.2 ms | 95.1 ms |
-| `uniform_150ms` | 12.9% | 50.6% (50.6 / 49.9 / 49.1) | 99.9% | 100.0% | 80.7 ms | 142.7 ms |
-| `halfnorm_50ms` | 24.4% | 62.5% (61.8 / 62.5 / 57.0) | 98.3% | 98.7% | 36.6 ms | 100.1 ms |
-| `quantized_50ms` | 49.4% | 74.7% (74.7 / 72.9 / 70.4) | 97.2% | 100.0% | 23.8 ms | 47.4 ms |
-| `quantized_100ms` | 20.7% | 62.2% (60.1 / 62.0 / 62.2) | 93.5% | 100.0% | 47.4 ms | 94.8 ms |
+| `uncloaked` | 83.6% | **84.2%** (84.2 / 84.1 / 82.4) | 5.7% | 6.6% | 0.0 ms | 0.0 ms |
+| `uniform_60ms` | 42.1% | 71.2% (69.8 / 71.2 / 65.0) | 77.5% | 73.6% | 30.0 ms | 57.0 ms |
+| `uniform_100ms` | 22.4% | 58.7% (58.5 / 58.7 / 52.0) | 96.1% | 97.1% | 50.1 ms | 95.1 ms |
+| `uniform_150ms` | 12.6% | 44.9% (44.9 / 44.1 / 38.1) | 99.3% | 99.6% | 76.3 ms | 142.6 ms |
+| `halfnorm_50ms` | 23.8% | 60.4% (60.4 / 59.8 / 52.3) | 95.6% | 96.5% | 34.4 ms | 98.9 ms |
+| `quantized_50ms` | 48.9% | 72.8% (72.8 / 72.5 / 69.1) | 97.8% | 100.0% | 23.7 ms | 47.4 ms |
+| `quantized_100ms` | 20.7% | 61.3% (60.7 / 61.3 / 57.2) | 94.9% | 100.0% | 47.2 ms | 94.7 ms |
 | `cmu_dmax30_lid2_llat0.5_z8` | 42.3% | 73.7% (72.7 / 73.7 / 68.9) | 13.4% | 13.0% | 10.9 ms | 30.0 ms |
 | `cmu_dmax60_lid1_llat1_z8` | 27.4% | 64.9% (63.1 / 64.9 / 60.5) | **9.3%** | **7.8%** | 12.9 ms | 60.0 ms |
 | `cmu_dmax60_lid5_llat0.5_z8` | 17.4% | 60.7% (60.7 / 60.4 / 56.6) | 18.6% | 14.0% | 30.6 ms | 60.0 ms |
 | `cmu_dmax100_lid1_llat1_z8` | 22.7% | 62.4% (62.4 / 60.7 / 57.8) | **9.0%** | **7.8%** | **7.2 ms** | 93.2 ms |
-| `cmu_dmax100_lid2_llat0.5_z8` | 16.2% | **58.7%** (57.8 / 58.7 / 55.4) | **7.0%** | **12.8%** | 63.8 ms | 100.0 ms |
+| `cmu_dmax100_lid2_llat0.5_z8` | 15.4% | **56.6%** (54.9 / 56.6 / 52.2) | 13.1% | 15.6% | 53.6 ms | 99.5 ms |
 | `cmu_dmax150_lid2_llat0.5_z8` | **10.9%** | **54.1%** (53.8 / 54.1 / **49.8**) | **12.5%** | 23.1% | **45.1 ms** | 146.5 ms |
 | `cmu_dmax150_lid5_llat0.1_z8` | **9.5%** | **53.3%** (52.4 / 53.3 / **49.4**) | 17.1% | 79.2% | 77.2 ms | 147.9 ms |
 
@@ -43,12 +43,12 @@ Random chance is **1.96%** (1/51). Uncloaked `f_bot` is calibrated at 95% valida
 | Matched Config | `z = 0` Static | `z = 0` Adaptive Max | `z = 8` Static | `z = 8` Adaptive Max | Adaptive Gain |
 |---|---:|---:|---:|---:|---:|
 | `dmax=60ms, lid=2, llat=0.5` | 19.1% | 68.7% | 25.9% | **64.4%** | **-4.3 pp** |
-| `dmax=100ms, lid=2, llat=0.5` | 15.7% | 65.6% | 16.2% | **58.7%** | **-6.9 pp** |
+| `dmax=100ms, lid=2, llat=0.5` | 11.6% | 65.8% | 15.4% | **56.6%** | **-9.2 pp** |
 | `dmax=150ms, lid=5, llat=0.1` | 12.9% | 65.1% | 9.5% | **53.3%** | **-11.8 pp** |
 
 ### Track A Physical Integrity
 - Across all 28 evaluated defenses, exact kinematic identity error `max |DD - (H + UD)|` stayed below `4.8e-7 s`.
-- On keystroke diagnostics (Figure 3), `G_theta` preserved the natural Hold Time (`H`) bell curve and digraph rollover (`UD < 0`: `14.9%` uncloaked vs. `14.5% to 20.3%` cloaked), whereas fixed-tick quantization produced sharp 50 ms comb spikes and half-normal jitter flattened `H` with an artificial 0-5 ms spike.
+- On keystroke diagnostics (Figure 3), `G_theta` preserved the natural Hold Time (`H`) bell curve and digraph rollover (`UD < 0`: `14.9%` uncloaked vs. `14.5% to 21.6%` cloaked), whereas fixed-tick quantization produced sharp 50 ms comb spikes and half-normal jitter flattened `H` with an artificial 0-5 ms spike.
 - Pushing privacy too aggressively (`cmu_dmax150_lid5_llat0.1_z8`) lowered adaptive re-ID slightly further (`53.3%`) but caused the unseen LightGBM auditor FPR to spike (`79.2%`), illustrating why an external unseen bot auditor is necessary to catch overfitting to `f_bot`.
 
 ![CMU Figure 1: Privacy-Humanity Pareto Frontier](assets/cmu_fig1_pareto.png)
@@ -87,11 +87,12 @@ Random chance is **0.83%** (1/120). Uncloaked `f_bot` is calibrated at 95% valid
 
 ## Limitations & Scope
 
-1. **Adaptive bot detection (`f_bot^adapt`) remains high.** While Chaumeleon fools both frozen (`f_bot`) and unseen external kinematic bot detectors (`7% to 25%` FPR), a dedicated adaptive bot detector trained specifically on pairs of uncloaked vs. Chaumeleon-cloaked traces still achieves high distinguishability (`adaptive_bot_auc ~ 0.92 to 0.999`). Chaumeleon defeats general human-vs.-bot detectors, not a detector explicitly trained to recognize Chaumeleon itself.
-2. **Causal privacy floor.** Neither track reaches random-chance adaptive re-identification (`1.96%` or `0.83%`). Preserving strict real-time causality, bounded UX lag (`<= 150 ms`), exact click accuracy, and human kinematics leaves coarse user timing and trajectory geometry intact under adaptive retraining.
-3. **Single-seed evaluation.** Both 14-point Pareto sweeps reported here use a single random seed (`seed = 42`). The training and evaluation scripts support multi-seed aggregation (`--seeds 42 123 7`) for variance estimates.
-4. **Fixed-text Track A benchmark.** Track A is evaluated on CMU's standard 11-key passphrase (`.tie5Roanl`). Extending Track A to arbitrary free-text typing requires replacing the 11-slot key ID with general keyboard-zone or hand embeddings trained on a free-text corpus.
-5. **Secondary mouse dataset (Balabit).** The codebase also includes a loader and evaluation pipeline for the 10-user Balabit mouse dataset (`--track balabit`); full benchmark tables above cover the larger 120-user SapiMouse dataset.
+1. **Adaptive bot detection (`f_bot^adapt`) and supervised negative classes.** Both `f_bot` and the unseen LightGBM auditor include jitter and fixed-tick quantization in their synthetic bot training sets (modeling known anomaly detectors), whereas Chaumeleon is out-of-distribution to them (`9.0% to 25%` FPR). When a dedicated adaptive bot detector (`f_bot^adapt`) is trained specifically on uncloaked vs. Chaumeleon-cloaked traces, distinguishability remains high (`adaptive_bot_auc ~ 0.92 to 0.999`). Chaumeleon defeats general human-vs.-bot detectors, not a detector explicitly trained to recognize Chaumeleon itself.
+2. **Offline single-draw adaptive auditing.** Adaptive attackers in `adaptive_eval.py` train on one cloaked realization of the training split rather than re-sampling fresh stochastic noise `z` on every epoch; an online-augmented adversary with query access to a stochastic defense could recover slightly higher adaptive accuracy.
+3. **Causal privacy floor.** Neither track reaches random-chance adaptive re-identification (`1.96%` or `0.83%`). Preserving strict real-time causality, bounded UX lag (`<= 150 ms`), exact click accuracy, and human kinematics leaves coarse user timing and trajectory geometry intact under adaptive retraining.
+4. **Single-seed evaluation.** Both 14-point Pareto sweeps reported here use a single random seed (`seed = 42`). The training and evaluation scripts support multi-seed aggregation (`--seeds 42 123 7`) for variance estimates.
+5. **Fixed-text Track A benchmark.** Track A is evaluated on CMU's standard 11-key passphrase (`.tie5Roanl`). Extending Track A to arbitrary free-text typing requires replacing the 11-slot key ID with general keyboard-zone or hand embeddings trained on a free-text corpus.
+6. **Secondary mouse dataset (Balabit).** The codebase also includes a loader and evaluation pipeline for the 10-user Balabit mouse dataset (`--track balabit`); full benchmark tables above cover the larger 120-user SapiMouse dataset.
 
 ---
 
